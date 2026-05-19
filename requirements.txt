@@ -9,5 +9,5 @@ pytest
 gradio
 pandas
 paddleocr
-paddlepaddle-tiny
-# pix2text  # 如果需要更强的公式识别，取消注释。初次运行建议先用基础OCR
+paddlepaddle
+opencv-python-headless
