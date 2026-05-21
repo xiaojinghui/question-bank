@@ -28,6 +28,7 @@ def process_paper(file):
         q_list = []
         for q in questions:
             q_list.append({
+                "层级": "  " * (q['level'] - 1) + str(q['level']),
                 "页码": q['page'],
                 "题号": q['title'],
                 "题干预览": q['stem'],
