@@ -27,42 +27,69 @@ class PDFParser:
         self.file_path = file_path
 
     def parse(self) -> List[Dict[str, Any]]:
-        questions = []
+        full_text = ""
         with pdfplumber.open(self.file_path) as pdf:
             for page in pdf.pages:
                 text = page.extract_text()
-                if not text: continue
-                
-                # 增强版正则：
-                # 1. 支持行首(^)或换行符(\n)
-                # 2. 支持中文大写题号 一二三...
-                # 3. 支持常见的点号或顿号
-                pattern = r'(?:^|\n)([一二三四五六七八九十]{1,2}[、.．])'
-                
-                # 使用 re.split 分割，并捕获分隔符
-                parts = re.split(pattern, text)
-                
-                # split 的结果：[前导文本, 题号1, 内容1, 题号2, 内容2, ...]
-                # 所以我们从 index 1 开始步进 2
-                for i in range(1, len(parts), 2):
-                    header = parts[i].strip()
-                    content = parts[i+1].strip() if i+1 < len(parts) else ""
-                    
-                    if header:
-                        questions.append({
-                            "title": header,
-                            "stem": content.split('\n')[0][:100], # 取内容第一行作为预览
-                            "content": header + content,
-                            "page": page.page_number
-                        })
+                if text:
+                    full_text += text + "\n"
         
-        # 如果还是没解析出题目，至少把整页内容作为一题，防止列表为空
-        if not questions:
-            questions.append({
+        if not full_text:
+            return [{"title": "错误", "stem": "未能提取到文本", "content": "", "page": 1, "level": 1}]
+
+        # 匹配不同层级的正则
+        l1_reg = r'[一二三四五六七八九十]{1,2}[、.．]'
+        l2_reg = r'\d+[.．]'
+        l3_reg = r'\(\d+\)|[①②③④⑤⑥⑦⑧⑨⑩]'
+
+        # 组合模式，使用捕获组来识别层级
+        # 注意：这里我们捕获题号本身
+        pattern = f'((?:^|\\n)\\s*({l1_reg})|(?:^|\\n|\\s)\\s*({l2_reg})(?=\\s|$)|(?:^|\\n|\\s)\\s*({l3_reg}))'
+        
+        matches = list(re.finditer(pattern, full_text))
+        
+        parsed_questions = []
+        for i in range(len(matches)):
+            match = matches[i]
+            start_pos = match.start()
+            end_pos = matches[i+1].start() if i+1 < len(matches) else len(full_text)
+            
+            # 确定层级和清洗后的题号
+            header = ""
+            level = 1
+            if match.group(2):
+                header = match.group(2).strip()
+                level = 1
+            elif match.group(3):
+                header = match.group(3).strip()
+                level = 2
+            elif match.group(4):
+                header = match.group(4).strip()
+                level = 3
+            
+            content = full_text[start_pos:end_pos].strip()
+            
+            # 提取题干预览
+            # 从内容中去掉匹配到的整个题号部分（包括前导空白）
+            matched_str = match.group(0)
+            stem_raw = content[len(matched_str.strip('\n')):].strip()
+            stem_preview = stem_raw.split('\n')[0][:100] if stem_raw else "无题干内容"
+            
+            parsed_questions.append({
+                "title": header,
+                "stem": stem_preview,
+                "content": content,
+                "level": level,
+                "page": 1 
+            })
+
+        if not parsed_questions:
+            parsed_questions.append({
                 "title": "未识别",
-                "stem": "未能自动拆分题目，请检查PDF格式",
-                "content": "无法识别结构",
+                "stem": "未能自动拆分题目，请检查PDF文本提取质量",
+                "content": full_text[:500],
+                "level": 1,
                 "page": 1
             })
             
-        return questions
+        return parsed_questions
