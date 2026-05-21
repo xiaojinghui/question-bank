@@ -33,17 +33,36 @@ class PDFParser:
                 text = page.extract_text()
                 if not text: continue
                 
-                # 增强版解析逻辑：识别一、二、三、等大题
-                parts = re.split(r'(\n[一二三四五六七八九十]、)', text)
-                header = ""
-                for part in parts:
-                    if re.match(r'\n[一二三四五六七八九十]、', part):
-                        header = part.strip()
-                    elif header:
+                # 增强版正则：
+                # 1. 支持行首(^)或换行符(\n)
+                # 2. 支持中文大写题号 一二三...
+                # 3. 支持常见的点号或顿号
+                pattern = r'(?:^|\n)([一二三四五六七八九十]{1,2}[、.．])'
+                
+                # 使用 re.split 分割，并捕获分隔符
+                parts = re.split(pattern, text)
+                
+                # split 的结果：[前导文本, 题号1, 内容1, 题号2, 内容2, ...]
+                # 所以我们从 index 1 开始步进 2
+                for i in range(1, len(parts), 2):
+                    header = parts[i].strip()
+                    content = parts[i+1].strip() if i+1 < len(parts) else ""
+                    
+                    if header:
                         questions.append({
                             "title": header,
-                            "stem": part.strip().split('\n')[0],
-                            "content": part.strip(),
+                            "stem": content.split('\n')[0][:100], # 取内容第一行作为预览
+                            "content": header + content,
                             "page": page.page_number
                         })
+        
+        # 如果还是没解析出题目，至少把整页内容作为一题，防止列表为空
+        if not questions:
+            questions.append({
+                "title": "未识别",
+                "stem": "未能自动拆分题目，请检查PDF格式",
+                "content": "无法识别结构",
+                "page": 1
+            })
+            
         return questions
