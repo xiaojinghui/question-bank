@@ -4,6 +4,7 @@ import json
 from PIL import Image
 import io
 import fitz  # PyMuPDF
+from google.api_core import exceptions
 
 class GeminiParser:
     def __init__(self, api_key: str, model_name: str = "gemini-1.5-flash"):
@@ -16,49 +17,49 @@ class GeminiParser:
         2. 图形描述：如果题目包含图形，请在题干中标记为 [图形]，并在 JSON 中增加一个 field "has_image": true。
         3. 语言：中文。
         4. 格式：严格的 JSON，不要包含 Markdown 代码块标记。
-        示例：
-        [{"title": "1.", "level": 2, "stem": "1+1等于几？", "options": {"A": "1", "B": "2"}, "has_image": false}]
         """
 
     def parse_pdf(self, file_path: str):
-        # 1. 使用 PyMuPDF 打开 PDF 并转换为图片
         doc = fitz.open(file_path)
         all_questions = []
         
         for idx, page in enumerate(doc):
-            # 处理速率限制 (TPM ~10)
-            if idx > 0:
-                time.sleep(6) 
+            # 基础延迟，防止瞬时并发
+            if idx > 0: time.sleep(2)
             
-            # 将页面渲染为像素图 (2倍缩放以保证公式清晰)
             pix = page.get_pixmap(matrix=fitz.Matrix(2, 2))
             img_data = pix.tobytes("png")
             img = Image.open(io.BytesIO(img_data))
             
-            try:
-                response = self.model.generate_content([self.prompt, img])
-                # 清理可能的 Markdown 代码块标记
-                clean_text = response.text.strip()
-                if clean_text.startswith("```json"):
-                    clean_text = clean_text[7:]
-                if clean_text.endswith("```"):
-                    clean_text = clean_text[:-3]
-                
-                page_questions = json.loads(clean_text.strip())
-                
-                # 注入页码信息
-                for q in page_questions:
-                    q['page'] = idx + 1
-                    if 'media' not in q: q['media'] = []
-                
-                all_questions.extend(page_questions)
-            except Exception as e:
-                all_questions.append({
-                    "title": f"第{idx+1}页解析失败",
-                    "level": 1,
-                    "stem": f"AI 解析错误: {str(e)}",
-                    "page": idx + 1
-                })
+            # 带有指数退避的重试逻辑
+            max_retries = 5
+            retry_delay = 10  # 初始重试等待时间 (秒)
+            
+            for attempt in range(max_retries):
+                try:
+                    response = self.model.generate_content([self.prompt, img])
+                    clean_text = response.text.strip()
+                    if "```json" in clean_text:
+                        clean_text = clean_text.split("```json")[1].split("```")[0]
+                    elif "```" in clean_text:
+                        clean_text = clean_text.split("```")[1].split("```")[0]
+                    
+                    page_questions = json.loads(clean_text.strip())
+                    for q in page_questions:
+                        q['page'] = idx + 1
+                    all_questions.extend(page_questions)
+                    break # 成功后跳出重试循环
+                    
+                except exceptions.ResourceExhausted as e:
+                    if attempt < max_retries - 1:
+                        print(f"触发频率限制 (429)，第 {attempt+1} 次重试，等待 {retry_delay}s...")
+                        time.sleep(retry_delay)
+                        retry_delay *= 2 # 指数增长等待时间
+                    else:
+                        all_questions.append({"title": f"第{idx+1}页", "stem": "解析失败：配额耗尽，请稍后再试或更换模型。"})
+                except Exception as e:
+                    all_questions.append({"title": f"第{idx+1}页", "stem": f"解析异常: {str(e)}"})
+                    break
         
         doc.close()
         return all_questions

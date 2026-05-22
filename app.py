@@ -70,9 +70,13 @@ with gr.Blocks(title="智能试卷 AI 工作台 v2.1", css=".gradio-container {m
             )
             
             model_dropdown = gr.Dropdown(
-                ["gemini-2.0-flash", "gemini-1.5-flash", "gemini-1.5-flash-8b", "gemini-2.0-flash-lite-preview-02-05"], 
-                label="AI 模型选择", 
-                value="gemini-2.0-flash"
+                [
+                    "gemini-3-flash-preview", 
+                    "gemini-2.5-flash", 
+                    "gemini-3.1-flash-lite"
+                ], 
+                label="AI 模型选择 (推荐使用 Lite 版以获得更高配额)", 
+                value="gemini-3.1-flash-lite"
             )
             btn = gr.Button("开始深度解析", variant="primary")
         
