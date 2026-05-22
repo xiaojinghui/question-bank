@@ -3,7 +3,7 @@ import time
 import json
 from PIL import Image
 import io
-import pdf2image
+import fitz  # PyMuPDF
 
 class GeminiParser:
     def __init__(self, api_key: str, model_name: str = "gemini-1.5-flash"):
@@ -21,20 +21,30 @@ class GeminiParser:
         """
 
     def parse_pdf(self, file_path: str):
-        # 1. PDF 转图片
-        images = pdf2image.convert_from_path(file_path, dpi=200)
+        # 1. 使用 PyMuPDF 打开 PDF 并转换为图片
+        doc = fitz.open(file_path)
         all_questions = []
         
-        for idx, img in enumerate(images):
+        for idx, page in enumerate(doc):
             # 处理速率限制 (TPM ~10)
             if idx > 0:
-                time.sleep(6) # 约每分钟 10 次请求的保护
+                time.sleep(6) 
+            
+            # 将页面渲染为像素图 (2倍缩放以保证公式清晰)
+            pix = page.get_pixmap(matrix=fitz.Matrix(2, 2))
+            img_data = pix.tobytes("png")
+            img = Image.open(io.BytesIO(img_data))
             
             try:
                 response = self.model.generate_content([self.prompt, img])
-                # 清理可能的 Markdown 格式
-                raw_json = response.text.replace("```json", "").replace("```", "").strip()
-                page_questions = json.loads(raw_json)
+                # 清理可能的 Markdown 代码块标记
+                clean_text = response.text.strip()
+                if clean_text.startswith("```json"):
+                    clean_text = clean_text[7:]
+                if clean_text.endswith("```"):
+                    clean_text = clean_text[:-3]
+                
+                page_questions = json.loads(clean_text.strip())
                 
                 # 注入页码信息
                 for q in page_questions:
@@ -46,8 +56,9 @@ class GeminiParser:
                 all_questions.append({
                     "title": f"第{idx+1}页解析失败",
                     "level": 1,
-                    "stem": str(e),
+                    "stem": f"AI 解析错误: {str(e)}",
                     "page": idx + 1
                 })
-                
+        
+        doc.close()
         return all_questions
