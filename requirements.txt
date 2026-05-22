@@ -11,3 +11,6 @@ pandas
 paddleocr
 paddlepaddle
 opencv-python-headless
+google-generativeai
+pdf2image
+Pillow
