@@ -24,6 +24,7 @@ class Question(Base):
     is_composite = Column(Boolean, default=False)
     semantic_fingerprint = Column(String(255), index=True)
     tags = Column(JSONB)  # List of strings: ["知识点1", "知识点2"]
+    metadata = Column(JSONB) # Store grade, semester, year, etc.
     difficulty = Column(Integer)
     
     # Relationships
