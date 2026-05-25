@@ -1,0 +1,16 @@
+sqlalchemy
+psycopg2-binary
+python-docx
+pdfplumber
+pydantic
+pydantic-settings
+python-dotenv
+pytest
+gradio
+pandas
+paddleocr
+paddlepaddle
+opencv-python-headless
+google-generativeai
+pymupdf
+Pillow
