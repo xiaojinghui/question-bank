@@ -1,0 +1,9 @@
+streamlit
+pymongo[srv]
+motor
+google-generativeai
+Pillow
+python-dotenv
+pydantic
+pydantic-settings
+markdown
