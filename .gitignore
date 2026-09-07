@@ -25,3 +25,10 @@ logs/
 docs/.vitepress/dist/
 docs/.vitepress/cache/
 docs/node_modules/
+
+# Hugging Face Space runtime data (mounted as Persistent Storage)
+data/
+
+# Python bytecode (also ignore any legacy pycache dirs)
+__pycache__/
+*.pyc

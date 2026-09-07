@@ -109,3 +109,25 @@ cd frontend && pnpm install && pnpm dev
 ## 贡献指南
 
 欢迎贡献！请阅读 [CONTRIBUTING.md](./CONTRIBUTING.md)。
+
+## Hugging Face 部署
+
+本仓库自带单容器 `Dockerfile`，在 Hugging Face Space 中使用 SQLite + 嵌入式 ChromaDB，无需外接数据库。
+
+### 一键创建
+
+1. 打开 <https://huggingface.co/new-space>，将 SDK 选为 **Docker**，并选择 **Blank** 模板。
+2. 创建后将本仓库推送到 Space 对应的 Git 仓库：
+
+   ```bash
+   git remote add space https://huggingface.co/spaces/<用户名>/<空间名>
+   git push space main:main
+   ```
+
+3. 在 Space 的 **Settings → Storage** 中新增 **Persistent Storage**（建议 ≥ 10 GB），用于保存数据库、向量库与上传文件。
+4. 在 **Settings → Variables and secrets** 中按需配置：
+   - `SECRET_KEY`：JWT 签名密钥（可用 `openssl rand -hex 32` 生成）。
+   - `LOG_LEVEL`（可选，默认 `INFO`）。
+5. 等待构建完成，打开 Space 的 **App** 页面进入初始化向导，创建管理员账号。
+
+> 数据统一保存在容器内的 `/data`，并映射到 Persistent Storage，重建 Space 不会丢失。
