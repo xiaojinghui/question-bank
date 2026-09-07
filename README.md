@@ -1,3 +1,13 @@
+---
+title: Question Bank
+emoji: 📚
+colorFrom: blue
+colorTo: indigo
+sdk: docker
+app_port: 7860
+pinned: false
+---
+
 # Question Bank —— AI 原生的题库系统
 
 ## 预览
