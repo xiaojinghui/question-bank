@@ -352,7 +352,7 @@ const sendMessage = async () => {
         }
 
         // 3. Stream response.
-        const token = useCookie('token').value
+        const token = useState<string | null>('auth-token').value
         const response = await fetch(`/api/v1/chat/sessions/${currentSessionId.value}/messages`, {
             method: 'POST',
             headers: {

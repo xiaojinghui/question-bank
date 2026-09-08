@@ -1,11 +1,22 @@
+import { watch } from 'vue'
 import type { User, LoginRequest, UserUpdatePassword } from '~/types'
 
 export const useAuth = () => {
-  const token = useCookie<string | null>('token', {
-    maxAge: 60 * 60 * 24 * 7, // 7 days
-    path: '/'
+  // 内存态 token 作为唯一事实来源，避免 cookie 写入未落盘时的竞态。
+  const token = useState<string | null>('auth-token', () => {
+    if (import.meta.client) {
+      return useCookie<string | null>('token', { maxAge: 60 * 60 * 24 * 7, path: '/' }).value
+    }
+    return null
   })
-  
+
+  // 同步内存态到持久化 cookie（供刷新后恢复登录态）。
+  watch(token, (v) => {
+    if (import.meta.client) {
+      useCookie<string | null>('token', { maxAge: 60 * 60 * 24 * 7, path: '/' }).value = v
+    }
+  })
+
   const user = useState<User | null>('auth-user', () => null)
   const loading = useState<boolean>('auth-loading', () => false)
 
