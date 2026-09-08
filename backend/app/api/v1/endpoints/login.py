@@ -70,7 +70,7 @@ async def login_access_token(
         max_age=int(access_token_expires.total_seconds()),
         path="/",
         samesite="lax",
-        secure=False,
+        secure=True,
     )
 
     return Token(
