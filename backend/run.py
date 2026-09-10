@@ -90,7 +90,9 @@ def run_server() -> None:
                 asyncio.run(seed_school_data())
                 print("[launcher] school data seed complete", file=sys.stderr)
             except Exception as exc:  # noqa: BLE001
+                import traceback
                 print(f"[launcher] school data seed failed: {exc}", file=sys.stderr)
+                traceback.print_exc()
 
     # Background worker (resilient: it waits internally until configured).
     proc = multiprocessing.Process(target=start_worker, daemon=True)
