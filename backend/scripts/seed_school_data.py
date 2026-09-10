@@ -47,6 +47,33 @@ TAGS_BY_CATEGORY = {
 
 # 学科及其知识点树（三级树：一级 -> 二级 -> [三级知识点]）
 # 为控制体量，这里给出各学科常用主干；可按需继续扩充。
+# 学科 slug 映射（中文名 -> 稳定的英文 slug；避免 slugify 对中文返回空串）
+SUBJECT_SLUGS = {
+    "小学语文": "primary-chinese",
+    "小学数学": "primary-math",
+    "小学英语": "primary-english",
+    "小学科学": "primary-science",
+    "小学道德与法治": "primary-morality-law",
+    "初中语文": "junior-chinese",
+    "初中数学": "junior-math",
+    "初中英语": "junior-english",
+    "初中物理": "junior-physics",
+    "初中化学": "junior-chemistry",
+    "初中生物": "junior-biology",
+    "初中历史": "junior-history",
+    "初中地理": "junior-geography",
+    "初中道德与法治": "junior-morality-law",
+    "高中语文": "senior-chinese",
+    "高中数学": "senior-math",
+    "高中英语": "senior-english",
+    "高中物理": "senior-physics",
+    "高中化学": "senior-chemistry",
+    "高中生物": "senior-biology",
+    "高中历史": "senior-history",
+    "高中地理": "senior-geography",
+    "高中政治": "senior-politics",
+}
+
 SUBJECTS = {
     "小学": {
         "小学语文": {
@@ -223,7 +250,12 @@ SUBJECTS = {
 # ---------------------------------------------------------------------------
 
 async def get_or_create_subject(db: AsyncSession, name: str, slug: str, description: str) -> Subject:
+    # 优先按 slug 匹配；若已存在同名但不同 slug 的学科，则复用避免触发 UNIQUE(name)。
     result = await db.execute(select(Subject).where(Subject.slug == slug))
+    existing = result.scalars().first()
+    if existing:
+        return existing
+    result = await db.execute(select(Subject).where(Subject.name == name))
     existing = result.scalars().first()
     if existing:
         return existing
@@ -313,7 +345,7 @@ async def get_or_create_knowledge_point(
 async def seed_subject_with_content(
     db: AsyncSession, stage: str, subject_name: str, tree: dict
 ) -> Subject:
-    subject_slug = slugify(subject_name)
+    subject_slug = SUBJECT_SLUGS.get(subject_name) or slugify(subject_name) or "subject"
     subject = await get_or_create_subject(
         db,
         name=subject_name,
@@ -329,13 +361,11 @@ async def seed_subject_with_content(
         for tag_name in TAGS_BY_CATEGORY.get(cat["name"], []):
             await get_or_create_tag(db, tag_name, subject.id, cat_obj.id)
 
-    # 知识点树（一级 -> 二级 -> 三级）
-    for level1_name, level2 in tree.items():
+    # 知识点树（一级 -> 二级知识点列表）
+    for level1_name, level2_names in tree.items():
         level1 = await get_or_create_knowledge_point(db, level1_name, subject.id)
-        for level2_name, level3_names in level2.items():
-            level2_obj = await get_or_create_knowledge_point(db, level2_name, subject.id, level1.id)
-            for level3_name in level3_names:
-                await get_or_create_knowledge_point(db, level3_name, subject.id, level2_obj.id)
+        for level2_name in level2_names:
+            await get_or_create_knowledge_point(db, level2_name, subject.id, level1.id)
 
     return subject
 
