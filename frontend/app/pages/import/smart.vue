@@ -154,13 +154,19 @@ const handlePaste = async (e: ClipboardEvent) => {
 }
 
 const handleAutoUpload = () => {
-    if (!file.value && !pastedImage.value) return;
+    if (!file.value && !pastedImage.value && !markdownContent.value.trim()) return;
     if (!globalSettings.value.subject_id) {
         toast.error('请先选择所属学科')
         return
     }
     if (parseMethod.value === 'ai' && embeddingConfigured.value && !chromaReachable.value) {
         if (!confirm('知识点向量库暂时不可达，是否跳过知识点自动匹配继续导入？')) return
+    }
+
+    // 纯文本粘贴优先处理
+    if (!file.value && !pastedImage.value && markdownContent.value.trim()) {
+        handleUploadMarkdown(false);
+        return;
     }
 
     // Auto-detect based on file type or pasted image
