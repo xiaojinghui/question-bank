@@ -54,10 +54,14 @@ def _open_browser(url: str) -> None:
 
 
 
-def _check_sqlite_health(db_url: str) -> None:
-    """启动时快速校验 SQLite；发现损坏时尝试 WAL checkpoint 恢复并给出明确提示。"""
+def _check_sqlite_health(db_url: str) -> bool:
+    """启动时快速校验 SQLite，返回是否可用。
+
+    发现损坏时先尝试 WAL checkpoint 恢复；仍不可用则返回 False，由调用方
+    决定是否重建（Hugging Face Space 等无状态部署下直接删库重建最省事）。
+    """
     if not db_url.startswith("sqlite"):
-        return
+        return True
     import sqlite3
 
     # sqlite+aiosqlite:////path -> /path
@@ -68,16 +72,44 @@ def _check_sqlite_health(db_url: str) -> None:
             row = conn.execute("PRAGMA quick_check;").fetchone()
             result = (row[0] if row else "").lower()
             if result == "ok":
-                return
+                return True
             print(f"[launcher] sqlite quick_check: {result}", file=sys.stderr)
             # 尝试合并 WAL 并截断，修复常见的主库/WAL 不一致
             conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
             row2 = conn.execute("PRAGMA quick_check;").fetchone()
             print(f"[launcher] sqlite quick_check after checkpoint: {row2}", file=sys.stderr)
+            return (row2[0] if row2 else "").lower() == "ok"
         finally:
             conn.close()
     except Exception as exc:  # noqa: BLE001
         print(f"[launcher] sqlite health check failed: {exc}", file=sys.stderr)
+        return False
+
+
+def _rebuild_corrupt_sqlite(db_url: str) -> None:
+    """删除损坏的 SQLite 文件（含 -wal/-shm），让后续迁移从零重建。
+
+    仅用于无状态/可重建部署（如 Hugging Face Space）；删除前保留一份 .corrupt
+    备份以防需要事后诊断。
+    """
+    if not db_url.startswith("sqlite"):
+        return
+    import sqlite3
+
+    path = db_url.split(":///", 1)[-1]
+    main = Path(path)
+    for candidate in (main, Path(f"{path}-wal"), Path(f"{path}-shm")):
+        if candidate.exists():
+            try:
+                if candidate == main:
+                    backup = Path(f"{path}.corrupt")
+                    candidate.replace(backup)
+                    print(f"[launcher] moved corrupt db -> {backup}", file=sys.stderr)
+                else:
+                    candidate.unlink()
+                    print(f"[launcher] removed {candidate.name}", file=sys.stderr)
+            except OSError as exc:  # noqa: BLE001
+                print(f"[launcher] failed to remove {candidate}: {exc}", file=sys.stderr)
 
 def start_worker() -> None:
     from app.tray import ensure_std_streams
@@ -102,9 +134,12 @@ def run_server() -> None:
     # Apply migrations up front when the database is already configured. On a
     # brand-new install this is skipped; the setup wizard migrates on /complete.
     if is_configured():
-        _check_sqlite_health(get_db_url())
+        db_url = get_db_url()
+        if not _check_sqlite_health(db_url):
+            # 数据库损坏且无法恢复：删除后由迁移从零重建（可重建的无状态部署）。
+            _rebuild_corrupt_sqlite(db_url)
         try:
-            run_migrations(get_db_url())
+            run_migrations(db_url)
         except Exception as exc:  # noqa: BLE001
             print(f"[launcher] migration failed: {exc}", file=sys.stderr)
 
