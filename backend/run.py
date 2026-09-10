@@ -10,6 +10,7 @@ Two roles, selected automatically:
 Force a role with ``--tray`` / ``--server`` or ``QB_ROLE=tray|server``.
 """
 
+import asyncio
 import multiprocessing
 import os
 import sys
@@ -78,6 +79,18 @@ def run_server() -> None:
             run_migrations(get_db_url())
         except Exception as exc:  # noqa: BLE001
             print(f"[launcher] migration failed: {exc}", file=sys.stderr)
+
+        # 可选：首次启动自动写入 小学/初中/高中 的学科、标签与知识点。
+        # 通过环境变量 AUTO_SEED_SCHOOL_DATA=1 开启（幂等，可重复运行）。
+        if os.getenv("AUTO_SEED_SCHOOL_DATA", "0") == "1":
+            try:
+                from scripts.seed_school_data import main as seed_school_data
+
+                print("[launcher] auto-seeding school data ...", file=sys.stderr)
+                asyncio.run(seed_school_data())
+                print("[launcher] school data seed complete", file=sys.stderr)
+            except Exception as exc:  # noqa: BLE001
+                print(f"[launcher] school data seed failed: {exc}", file=sys.stderr)
 
     # Background worker (resilient: it waits internally until configured).
     proc = multiprocessing.Process(target=start_worker, daemon=True)

@@ -49,7 +49,8 @@ ENV PATH="/app/.venv/bin:$PATH" \
     HOST="0.0.0.0" \
     PORT="7860" \
     OPEN_UI="0" \
-    QB_ROLE="server"
+    QB_ROLE="server" \
+    AUTO_SEED_SCHOOL_DATA="1"
 
 USER nonroot
 EXPOSE 7860
