@@ -34,7 +34,9 @@ def _apply_sqlite_pragmas(bound_engine) -> None:
         cursor = dbapi_conn.cursor()
         cursor.execute("PRAGMA journal_mode=WAL;")
         cursor.execute("PRAGMA busy_timeout=5000;")
-        cursor.execute("PRAGMA synchronous=NORMAL;")
+        # FULL 比 NORMAL 更能抵抗容器被强杀导致的 WAL 丢失/损坏。
+        cursor.execute("PRAGMA synchronous=FULL;")
+        cursor.execute("PRAGMA wal_autocheckpoint=1000;")
         cursor.execute("PRAGMA foreign_keys=ON;")
         cursor.close()
 

@@ -52,6 +52,33 @@ def _open_browser(url: str) -> None:
         webbrowser.open(url)
 
 
+
+
+def _check_sqlite_health(db_url: str) -> None:
+    """启动时快速校验 SQLite；发现损坏时尝试 WAL checkpoint 恢复并给出明确提示。"""
+    if not db_url.startswith("sqlite"):
+        return
+    import sqlite3
+
+    # sqlite+aiosqlite:////path -> /path
+    path = db_url.split(":///", 1)[-1]
+    try:
+        conn = sqlite3.connect(path)
+        try:
+            row = conn.execute("PRAGMA quick_check;").fetchone()
+            result = (row[0] if row else "").lower()
+            if result == "ok":
+                return
+            print(f"[launcher] sqlite quick_check: {result}", file=sys.stderr)
+            # 尝试合并 WAL 并截断，修复常见的主库/WAL 不一致
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+            row2 = conn.execute("PRAGMA quick_check;").fetchone()
+            print(f"[launcher] sqlite quick_check after checkpoint: {row2}", file=sys.stderr)
+        finally:
+            conn.close()
+    except Exception as exc:  # noqa: BLE001
+        print(f"[launcher] sqlite health check failed: {exc}", file=sys.stderr)
+
 def start_worker() -> None:
     from app.tray import ensure_std_streams
 
@@ -75,6 +102,7 @@ def run_server() -> None:
     # Apply migrations up front when the database is already configured. On a
     # brand-new install this is skipped; the setup wizard migrates on /complete.
     if is_configured():
+        _check_sqlite_health(get_db_url())
         try:
             run_migrations(get_db_url())
         except Exception as exc:  # noqa: BLE001
