@@ -19,7 +19,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.session import SessionLocal, get_engine, dispose_engine
 from app.models.subject import Subject
-from app.models.tag import Tag, TagCategory
+from app.models.tag import Tag
+from app.models.tag_category import TagCategory
 from app.models.knowledge_point import KnowledgePoint
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
