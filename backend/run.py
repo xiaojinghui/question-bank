@@ -111,6 +111,63 @@ def _rebuild_corrupt_sqlite(db_url: str) -> None:
             except OSError as exc:  # noqa: BLE001
                 print(f"[launcher] failed to remove {candidate}: {exc}", file=sys.stderr)
 
+def _ensure_initial_admin() -> None:
+    """幂等创建初始管理员账号，并默认开放注册。
+
+    针对「DB_URL 已配置、跳过首次运行向导」的部署（如 Hugging Face Space），
+    否则重建后的空库没有任何用户，导致无法登录。账号密码可通过环境变量
+    INITIAL_ADMIN_USERNAME / INITIAL_ADMIN_PASSWORD 覆盖，默认 admin/admin123。
+    """
+    from app.db.session import SessionLocal
+
+    username = os.getenv("INITIAL_ADMIN_USERNAME", "admin").strip() or "admin"
+    password = os.getenv("INITIAL_ADMIN_PASSWORD", "admin123")
+
+    from app.crud.crud_user import user as crud_user
+    from app.crud.crud_system_setting import system_setting
+    from app.schemas.user import UserCreate
+    from app.schemas.system_setting import SystemSettingCreate
+
+    async def _run() -> None:
+        from app.api.v1.endpoints.login import (
+            REGISTRATION_ENABLED_KEY,
+        )
+
+        async with SessionLocal() as db:
+            existing = await crud_user.get_by_username(db, username=username)
+            if existing:
+                print(f"[launcher] initial admin '{username}' already exists", file=sys.stderr)
+            else:
+                await crud_user.create(
+                    db,
+                    obj_in=UserCreate(
+                        username=username,
+                        password=password,
+                        is_superuser=True,
+                        is_active=True,
+                    ),
+                )
+                print(
+                    f"[launcher] created initial admin username={username!r} "
+                    f"(override via INITIAL_ADMIN_USERNAME / INITIAL_ADMIN_PASSWORD)",
+                    file=sys.stderr,
+                )
+
+            # 默认开放注册，方便后续自建账号；已存在的设置不覆盖。
+            if await system_setting.get_by_key(db, REGISTRATION_ENABLED_KEY) is None:
+                await system_setting.create(
+                    db,
+                    obj_in=SystemSettingCreate(
+                        key=REGISTRATION_ENABLED_KEY,
+                        value="true",
+                        description="Allow self-service registration",
+                    ),
+                )
+                print("[launcher] enabled user registration by default", file=sys.stderr)
+
+    asyncio.run(_run())
+
+
 def start_worker() -> None:
     from app.tray import ensure_std_streams
 
@@ -156,6 +213,12 @@ def run_server() -> None:
                 import traceback
                 print(f"[launcher] school data seed failed: {exc}", file=sys.stderr)
                 traceback.print_exc()
+
+        # 确保空库上存在可登录的初始管理员（幂等），并默认开放注册。
+        try:
+            _ensure_initial_admin()
+        except Exception as exc:  # noqa: BLE001
+            print(f"[launcher] initial admin setup failed: {exc}", file=sys.stderr)
 
     # Background worker (resilient: it waits internally until configured).
     proc = multiprocessing.Process(target=start_worker, daemon=True)
