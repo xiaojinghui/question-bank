@@ -31,6 +31,7 @@ class ExtractionStrategy(Protocol):
         db: AsyncSession,
         *,
         image_data: bytes | None = None,
+        images: list[bytes] | None = None,
         filename: str | None = None,
         mode: str = "extract",
         subject_id: Optional[int] = None,
@@ -67,11 +68,13 @@ class AIExtractor:
         db: AsyncSession,
         *,
         image_data: bytes | None = None,
+        images: list[bytes] | None = None,
         filename: str | None = None,
         mode: str = "extract",
         subject_id: Optional[int] = None,
     ) -> list[dict]:
-        provider_name, config = await resolve_active_provider(db, is_vision=bool(image_data))
+        has_images = bool(image_data or images)
+        provider_name, config = await resolve_active_provider(db, is_vision=has_images)
         if provider_name is None:
             logger.warning("No active AI provider configuration found.")
             return []
@@ -85,7 +88,7 @@ class AIExtractor:
         # 视觉抽取没有 markdown 文本可遮罩;文本抽取才需要把图片 token 换成占位符再喂给 AI。
         masked_content = content
         image_map: dict[str, str] = {}
-        if not image_data and content:
+        if not has_images and content:
             masked_content, image_map = mask_images(content)
 
         final_content = masked_content
@@ -93,9 +96,11 @@ class AIExtractor:
             final_content = f"文件名: {filename}\n\n{masked_content}"
 
         try:
-            questions = await provider.extract_questions(final_content, image_data, config)
+            questions = await provider.extract_questions(
+                final_content, image_data, images=images, config=config
+            )
             # 文本路径无论是否遮罩到图片都跑还原,以清掉 AI 凭空写出的裸露占位符;视觉路径不涉及。
-            if not image_data:
+            if not has_images:
                 questions = self._restore_images(questions, image_map)
             await self.enricher.enrich(
                 questions, subject_id=subject_id, provider=provider, config=config
@@ -135,9 +140,9 @@ class TemplateExtractor:
         db: AsyncSession,
         *,
         image_data: bytes | None = None,
+        images: list[bytes] | None = None,
         filename: str | None = None,
         mode: str = "extract",
         subject_id: Optional[int] = None,
     ) -> list[dict]:
         return parse_structured(content)
-

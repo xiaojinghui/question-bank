@@ -176,6 +176,15 @@ const handleAutoUpload = () => {
         handleUploadMarkdownArchive();
     } else if (file.value && file.value.name.endsWith('.md')) {
         handleUploadMarkdown(true);
+    } else if (file.value && file.value.name.toLowerCase().endsWith('.pdf')) {
+        toast.info('PDF 请使用批量智能导入', {
+            description: 'PDF 会按页渲染并分批视觉识别，适合后台异步处理。',
+            action: {
+                label: '前往',
+                onClick: () => navigateTo('/imports'),
+            },
+        })
+        return
     } else {
         handleUploadDocx(); // Default to docx
     }
@@ -464,7 +473,7 @@ const reset = () => {
                                 type="file"
                                 id="mega-file-upload"
                                 class="absolute inset-0 w-full h-full opacity-0 cursor-pointer z-10"
-                                accept=".docx,.md,.zip,image/*"
+                                accept=".docx,.md,.zip,.pdf,image/*"
                                 @change="handleFileChange"
                                 :disabled="isUploading"
                                 title="点击上传文件"
@@ -482,6 +491,7 @@ const reset = () => {
                                 <div class="flex items-center justify-center gap-4 text-xs text-muted-foreground mt-4">
                                     <span class="flex items-center gap-1"><FileText class="h-3 w-3"/> Word (.docx)</span>
                                     <span class="flex items-center gap-1"><FileCode class="h-3 w-3"/> Markdown (.md / .zip)</span>
+                                    <span class="flex items-center gap-1"><FileText class="h-3 w-3"/> PDF（请用批量导入）</span>
                                     <span class="flex items-center gap-1"><ImageIcon class="h-3 w-3"/> 图片提取</span>
                                 </div>
                             </div>

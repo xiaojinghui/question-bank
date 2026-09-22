@@ -26,8 +26,10 @@ class _FakeResponse:
 class _FakeCompletions:
     def __init__(self, content):
         self._content = content
+        self.last_kwargs = None
 
     async def create(self, **kwargs):
+        self.last_kwargs = kwargs
         return _FakeResponse(self._content)
 
 
@@ -47,8 +49,11 @@ class _FakeAsyncOpenAI:
 
 def _install_fake_openai(monkeypatch, response_content):
     module = types.ModuleType("openai")
-    module.AsyncOpenAI = _FakeAsyncOpenAI(response_content)
+    fake_client = _FakeAsyncOpenAI(response_content)
+    module.AsyncOpenAI = fake_client
+    module._fake_client = fake_client
     monkeypatch.setitem(sys.modules, "openai", module)
+    return module
 
 
 @pytest.mark.parametrize(
@@ -69,3 +74,28 @@ async def test_openai_extract_normalizes_response_shapes(monkeypatch, response_c
     result = await provider.extract_questions("内容", None, {"API_KEY": "k"})
 
     assert len(result) == expected
+
+
+async def test_openai_extract_sends_multiple_images(monkeypatch):
+    module = _install_fake_openai(
+        monkeypatch,
+        '{"questions": [{"q_type": "single_choice", "content": "Q"}]}',
+    )
+
+    provider = OpenAIProvider()
+    result = await provider.extract_questions(
+        "内容",
+        None,
+        images=[b"\x89PNG-page-1", b"\x89PNG-page-2"],
+        config={"API_KEY": "k"},
+    )
+
+    request_kwargs = module._fake_client.chat.completions.last_kwargs
+    user_message = request_kwargs["messages"][1]
+    image_parts = [
+        part for part in user_message["content"] if part["type"] == "image_url"
+    ]
+
+    assert len(result) == 1
+    assert user_message["content"][0]["text"].endswith("这组图片")
+    assert len(image_parts) == 2

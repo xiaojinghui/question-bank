@@ -65,6 +65,13 @@ interface QueueStats {
     cancelled: number
 }
 
+interface ImportProgress {
+    batch: number
+    total_batches: number
+    questions_so_far: number
+    failed_batches?: unknown[]
+}
+
 interface User {
     id: number
     full_name: string
@@ -369,6 +376,37 @@ const getResultCount = (summaryJson?: string) => {
         return 0
     }
 }
+
+const getTaskProgress = (summaryJson?: string): ImportProgress | null => {
+    if (!summaryJson) return null
+    try {
+        const summary = JSON.parse(summaryJson)
+        if (summary?.stage !== 'processing' || !summary.total_batches) return null
+        return {
+            batch: Number(summary.batch || 0),
+            total_batches: Number(summary.total_batches),
+            questions_so_far: Number(summary.questions_so_far || 0),
+            failed_batches: summary.failed_batches,
+        }
+    } catch {
+        return null
+    }
+}
+
+const getProgressPercent = (progress: ImportProgress) => {
+    if (!progress.total_batches) return 0
+    return Math.min(100, Math.round((progress.batch / progress.total_batches) * 100))
+}
+
+const getFailedBatchCount = (summaryJson?: string) => {
+    if (!summaryJson) return 0
+    try {
+        const summary = JSON.parse(summaryJson)
+        return Array.isArray(summary.failed_batches) ? summary.failed_batches.length : 0
+    } catch {
+        return 0
+    }
+}
 </script>
 
 <template>
@@ -484,7 +522,7 @@ const getResultCount = (summaryJson?: string) => {
                     @dragover.prevent="handleDragOver"
                     @dragleave.prevent="handleDragLeave"
                     @drop.prevent="handleDrop">
-                    <input type="file" multiple accept=".docx,.md,.zip" class="hidden" id="file-upload"
+                    <input type="file" multiple accept=".docx,.md,.zip,.pdf" class="hidden" id="file-upload"
                         @change="handleFileChange" :disabled="isUploading">
                     <input ref="folderInput" type="file" webkitdirectory directory multiple class="hidden"
                         @change="handleFolderChange" :disabled="isUploading">
@@ -495,7 +533,7 @@ const getResultCount = (summaryJson?: string) => {
                         </div>
                         <div class="space-y-1">
                             <span class="text-lg font-medium block">点击选择文件 (支持多选)</span>
-                            <span class="text-sm text-muted-foreground">支持拖拽上传，支持批量上传 .docx, .md, .zip 格式。上传文件后，系统将自动处理，不需要一直👀着。</span>
+                            <span class="text-sm text-muted-foreground">支持拖拽上传，支持批量上传 .docx, .md, .zip, .pdf 格式。上传文件后，系统将自动处理，不需要一直👀着。</span>
                         </div>
                     </label>
                     <div class="mt-2 text-xs text-muted-foreground">
@@ -594,6 +632,24 @@ const getResultCount = (summaryJson?: string) => {
                                 <div v-if="task.status === 'completed'" class="text-sm text-green-600 flex items-center gap-1">
                                     <CheckCircle class="h-3 w-3" />
                                     成功提取 {{ getResultCount(task.result_summary) }} 题
+                                    <span v-if="getFailedBatchCount(task.result_summary) > 0" class="text-amber-600">
+                                        （{{ getFailedBatchCount(task.result_summary) }} 个批次失败）
+                                    </span>
+                                </div>
+                                <div v-else-if="task.status === 'processing' && getTaskProgress(task.result_summary)" class="space-y-1">
+                                    <div class="h-2 w-32 overflow-hidden rounded-full bg-muted">
+                                        <div
+                                            class="h-full rounded-full bg-primary transition-all"
+                                            :style="{ width: `${getProgressPercent(getTaskProgress(task.result_summary)!)}%` }"
+                                        />
+                                    </div>
+                                    <div class="text-xs text-muted-foreground">
+                                        批次 {{ getTaskProgress(task.result_summary)!.batch }}/{{ getTaskProgress(task.result_summary)!.total_batches }}
+                                        · 已识别 {{ getTaskProgress(task.result_summary)!.questions_so_far }} 题
+                                    </div>
+                                    <div v-if="getFailedBatchCount(task.result_summary) > 0" class="text-xs text-amber-600">
+                                        {{ getFailedBatchCount(task.result_summary) }} 个批次降批后仍失败
+                                    </div>
                                 </div>
                                 <div v-else-if="task.status === 'failed'" class="text-sm text-destructive flex items-center gap-1">
                                     <TooltipProvider>

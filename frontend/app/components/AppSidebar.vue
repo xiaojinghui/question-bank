@@ -22,6 +22,7 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
 import CustomSidebarTrigger from '~/components/CustomSidebarTrigger.vue'
+import { Badge } from '@/components/ui/badge'
 import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar'
 import UserProfileDialog from '~/components/UserProfileDialog.vue'
 import ChangePasswordDialog from '~/components/ChangePasswordDialog.vue'
@@ -36,6 +37,7 @@ const route = useRoute()
 const { user, logout } = useAuth()
 const router = useRouter()
 const chat = useGlobalChat()
+const importQueue = useImportQueue()
 const isProfileOpen = ref(false)
 const isChangePasswordOpen = ref(false)
 const colorMode = useColorMode()
@@ -164,6 +166,9 @@ const navActiveClass = 'border-l-2 border-transparent data-[active=true]:border-
                   <NuxtLink to="/imports">
                     <Layers />
                     <span>批量智能导入</span>
+                    <Badge v-if="importQueue.activeCount.value > 0" class="ml-auto h-5 min-w-5 px-1.5">
+                      {{ importQueue.activeCount.value }}
+                    </Badge>
                   </NuxtLink>
                 </SidebarMenuButton>
               </SidebarMenuItem>

@@ -7,6 +7,7 @@ import { useLocalStorage, useSessionStorage } from '@vueuse/core'
 
 const { fetchUser, token, user } = useAuth()
 const { state: updateState, check: checkUpdate } = useUpdateCheck()
+const importQueue = useImportQueue()
 const ignoredVersion = useLocalStorage('ignored-update-version', '')
 const hasPrompted = useSessionStorage('update-prompted', false)
 
@@ -16,6 +17,7 @@ onMounted(async () => {
     await fetchUser()
   }
   // 让所有登录用户都能检查更新，以便进行对应权限的弹窗提示
+  importQueue.start()
   await checkUpdate()
   
   const latest = updateState.value.latest
@@ -50,6 +52,11 @@ onMounted(async () => {
       })
     }
   }
+
+})
+
+onUnmounted(() => {
+  importQueue.stop()
 })
 </script>
 

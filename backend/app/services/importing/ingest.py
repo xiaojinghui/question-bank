@@ -11,9 +11,9 @@ import re
 import shutil
 import uuid
 import zipfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import BinaryIO, Optional
+from typing import BinaryIO, List, Optional
 from urllib.parse import quote, unquote, urlsplit
 
 import pypandoc
@@ -28,6 +28,8 @@ class CanonicalDoc:
     filename: Optional[str] = None           # 传给 AI 抽取的文件名上下文
     image_data: Optional[bytes] = None       # 视觉抽取用
     image_url: Optional[str] = None          # 图像源的公开访问 URL
+    images: List[bytes] = field(default_factory=list)       # PDF 等多页视觉源
+    image_urls: List[str] = field(default_factory=list)     # 多图源的公开访问 URL
 
 
 def _ensure_task_id(task_id: Optional[str]) -> str:
@@ -249,3 +251,43 @@ class ImageIngestor:
             image_data=image_data,
             image_url=f"/static/media/{task_id}/{image_filename}",
         )
+
+
+class PdfIngestor:
+    async def ingest(
+        self, file_path: Path, *, task_id: Optional[str] = None
+    ) -> CanonicalDoc:
+        """Render PDF pages to PNG files for vision-model extraction."""
+        task_id = _ensure_task_id(task_id)
+        media_dir = settings.MEDIA_DIR / task_id
+        images, image_urls = await asyncio.to_thread(
+            self._render_pages, file_path, media_dir, task_id
+        )
+        return CanonicalDoc(
+            task_id=task_id,
+            filename=file_path.name,
+            images=images,
+            image_urls=image_urls,
+        )
+
+    def _render_pages(
+        self, file_path: Path, media_dir: Path, task_id: str
+    ) -> tuple[list[bytes], list[str]]:
+        try:
+            import pymupdf
+        except ImportError as exc:
+            raise RuntimeError("PyMuPDF is required for PDF import") from exc
+
+        media_dir.mkdir(parents=True, exist_ok=True)
+        images: list[bytes] = []
+        image_urls: list[str] = []
+        with pymupdf.open(file_path) as document:
+            for page_number, page in enumerate(document, start=1):
+                matrix = pymupdf.Matrix(2, 2)
+                pixmap = page.get_pixmap(matrix=matrix, alpha=False)
+                image_data = pixmap.tobytes("png")
+                image_path = media_dir / f"page-{page_number}.png"
+                image_path.write_bytes(image_data)
+                images.append(image_data)
+                image_urls.append(f"/static/media/{task_id}/page-{page_number}.png")
+        return images, image_urls

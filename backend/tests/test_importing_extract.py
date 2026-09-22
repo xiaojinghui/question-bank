@@ -60,9 +60,13 @@ class _StubProvider:
     def __init__(self, questions):
         self._questions = questions
         self.received_content = None
+        self.received_image_data = None
+        self.received_images = None
 
-    async def extract_questions(self, content, image_data=None, config=None):
+    async def extract_questions(self, content, image_data=None, images=None, config=None):
         self.received_content = content
+        self.received_image_data = image_data
+        self.received_images = images
         return self._questions
 
 
@@ -164,3 +168,30 @@ async def test_extract_without_images_is_a_no_op_for_masking(monkeypatch, db_ses
 
     assert "没有图片的内容" in stub_provider.received_content
     assert result[0]["content"] == "没有图片的题目"
+
+
+async def test_extract_passes_multiple_images_to_provider(monkeypatch, db_session):
+    stub_provider = _StubProvider([AIQuestion(q_type="single_choice", content="公式题")])
+    resolved_vision = None
+
+    async def _stub_resolve_active_provider(db, *, is_vision=False):
+        nonlocal resolved_vision
+        resolved_vision = is_vision
+        return "openai", {}
+
+    monkeypatch.setattr(extract_module, "resolve_active_provider", _stub_resolve_active_provider)
+    monkeypatch.setattr(extract_module, "get_ai_provider", lambda name: stub_provider)
+
+    extractor = AIExtractor(prompt_builder=_StubPromptBuilder(), enricher=_StubEnricher())
+    result = await extractor.extract(
+        "",
+        db_session,
+        images=[b"page-1", b"page-2", b"page-3"],
+        mode="extract",
+        subject_id=None,
+    )
+
+    assert resolved_vision is True
+    assert stub_provider.received_image_data is None
+    assert stub_provider.received_images == [b"page-1", b"page-2", b"page-3"]
+    assert result[0]["content"] == "公式题"

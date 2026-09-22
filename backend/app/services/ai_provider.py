@@ -8,6 +8,31 @@ from app.schemas.ai import AIQuestion, QuestionList
 
 logger = logging.getLogger(__name__)
 
+
+def _clean_json_response(text: str) -> str:
+    """Strip surrounding whitespace and ```json/``` markdown fences from a model reply."""
+    text = text.strip()
+    if text.startswith("```json"):
+        text = text[7:]
+    elif text.startswith("```"):
+        text = text[3:]
+    if text.endswith("```"):
+        text = text[:-3]
+    return text.strip()
+
+
+def _image_mime_type(image_data: bytes) -> str:
+    if image_data.startswith(b"\xff\xd8"):
+        return "image/jpeg"
+    if image_data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if image_data.startswith(b"GIF87a") or image_data.startswith(b"GIF89a"):
+        return "image/gif"
+    if image_data.startswith(b"RIFF") and image_data[8:12] == b"WEBP":
+        return "image/webp"
+    return "image/png"
+
+
 class ToolCall(BaseModel):
     id: str
     name: str
@@ -40,13 +65,20 @@ class AIProvider(ABC):
         pass
 
     @abstractmethod
-    async def extract_questions(self, content: str, image_data: bytes = None, config: Dict[str, str] = None) -> List[AIQuestion]:
+    async def extract_questions(
+        self,
+        content: str,
+        image_data: bytes = None,
+        config: Dict[str, str] = None,
+        images: Optional[List[bytes]] = None,
+    ) -> List[AIQuestion]:
         """
         Extract questions from text content or image.
         
         Args:
             content: Text content to process
-            image_data: Optional image bytes
+            image_data: Optional single image bytes
+            images: Optional multiple image bytes
             config: Dictionary containing provider-specific configuration (API keys, models, etc.)
             
         Returns:
@@ -301,7 +333,13 @@ class GeminiProvider(AIProvider):
             logger.error(f"Gemini chat error: {e}")
             yield f"Error: {str(e)}"
 
-    async def extract_questions(self, content: str, image_data: bytes = None, config: Dict[str, str] = None) -> List[AIQuestion]:
+    async def extract_questions(
+        self,
+        content: str,
+        image_data: bytes = None,
+        config: Dict[str, str] = None,
+        images: Optional[List[bytes]] = None,
+    ) -> List[AIQuestion]:
         try:
             from google import genai
             from google.genai import types
@@ -336,12 +374,21 @@ class GeminiProvider(AIProvider):
 {content}"""
         prompt_template = config.get("AI_EXTRACT_PROMPT", default_prompt)
         
-        if image_data:
+        image_items = list(images or [])
+        if not image_items and image_data:
+            image_items = [image_data]
+
+        if image_items:
             model_name = config.get("MODEL_NAME", "gemini-2.0-flash-exp") # Updated default or keep existing
             prompt_text = prompt_template.replace("{content}", "")
             contents = [
                 prompt_text,
-                types.Part.from_bytes(data=image_data, mime_type="image/png")
+                *[
+                    types.Part.from_bytes(
+                        data=image, mime_type=_image_mime_type(image)
+                    )
+                    for image in image_items
+                ],
             ]
         else:
             model_name = config.get("MODEL_NAME", "gemini-2.0-flash-exp")
@@ -360,10 +407,10 @@ class GeminiProvider(AIProvider):
                 )
 
             response = await asyncio.to_thread(generate_content)
-            
+
             if response.text:
                 logger.debug(f"Gemini response: {response.text}")
-                cleaned_text = self._clean_json_response(response.text)
+                cleaned_text = _clean_json_response(response.text)
                 try:
                     return [AIQuestion(**q) for q in json.loads(cleaned_text)]
                 except json.JSONDecodeError as e:
@@ -374,17 +421,6 @@ class GeminiProvider(AIProvider):
             logger.error(f"Gemini API error: {e}")
             raise e
         return []
-
-    def _clean_json_response(self, text: str) -> str:
-        text = text.strip()
-        # Remove markdown code blocks
-        if text.startswith("```json"):
-            text = text[7:]
-        elif text.startswith("```"):
-            text = text[3:]
-        if text.endswith("```"):
-            text = text[:-3]
-        return text.strip()
 
     async def rerank_knowledge_points(self, question_content: str, candidates: List[str], config: Dict[str, str] = None) -> List[str]:
         try:
@@ -652,7 +688,13 @@ class OpenAIProvider(AIProvider):
             logger.error(f"OpenAI chat error: {e}")
             yield f"Error: {str(e)}"
 
-    async def extract_questions(self, content: str, image_data: bytes = None, config: Dict[str, str] = None) -> List[AIQuestion]:
+    async def extract_questions(
+        self,
+        content: str,
+        image_data: bytes = None,
+        config: Dict[str, str] = None,
+        images: Optional[List[bytes]] = None,
+    ) -> List[AIQuestion]:
         try:
             from openai import AsyncOpenAI
         except ImportError:
@@ -690,39 +732,37 @@ class OpenAIProvider(AIProvider):
 请只输出符合上述 Schema 的实际数据 JSON。"""
             messages.append({"role": "system", "content": system_prompt})
 
-            if image_data:
-                logger.debug(f"Preparing OpenAI request with image ({len(image_data)} bytes)")
-                import base64
-                
-                # Simple mime type detection
-                mime_type = "image/png"
-                if image_data.startswith(b'\xff\xd8'):
-                    mime_type = "image/jpeg"
-                elif image_data.startswith(b'\x89PNG\r\n\x1a\n'):
-                    mime_type = "image/png"
-                elif image_data.startswith(b'GIF87a') or image_data.startswith(b'GIF89a'):
-                    mime_type = "image/gif"
-                elif image_data.startswith(b'RIFF') and image_data[8:12] == b'WEBP':
-                    mime_type = "image/webp"
+            image_items = list(images or [])
+            if not image_items and image_data:
+                image_items = [image_data]
 
-                base64_image = base64.b64encode(image_data).decode('utf-8')
-                
-                # Improve prompt for image context
+            if image_items:
+                logger.debug(f"Preparing OpenAI request with {len(image_items)} image(s)")
+                import base64
+
                 if "{content}" in prompt_template:
-                    prompt_text = prompt_template.replace("{content}", "这张图片")
+                    prompt_text = prompt_template.replace(
+                        "{content}", "这组图片" if len(image_items) > 1 else "这张图片"
+                    )
                 else:
                     prompt_text = prompt_template
-                
+
+                image_parts = []
+                for image in image_items:
+                    mime_type = _image_mime_type(image)
+                    base64_image = base64.b64encode(image).decode('utf-8')
+                    image_parts.append({
+                        "type": "image_url",
+                        "image_url": {
+                            "url": f"data:{mime_type};base64,{base64_image}"
+                        }
+                    })
+
                 messages.append({
                     "role": "user",
                     "content": [
                         {"type": "text", "text": prompt_text},
-                        {
-                            "type": "image_url",
-                            "image_url": {
-                                "url": f"data:{mime_type};base64,{base64_image}"
-                            }
-                        }
+                        *image_parts
                     ]
                 })
             else:
@@ -739,17 +779,30 @@ class OpenAIProvider(AIProvider):
             
             content = response.choices[0].message.content
             logger.debug(f"OpenAI raw response content: {content}")
-            if not content:
+            if not content or not content.strip():
                 logger.warning("OpenAI returned empty content")
-                return []
-            
+                raise ValueError(
+                    "AI 模型返回了空内容，未能提取到题目。请检查 AI 服务商配置（模型名 / Base URL / API Key）是否可用。"
+                )
+
+            # Some OpenAI-compatible proxies (e.g. CLIProxyAPI wrapping Gemini CLI)
+            # ignore ``response_format`` and reply with prose or fenced JSON, so
+            # normalize before parsing rather than surfacing a bare JSON error.
+            cleaned = _clean_json_response(content)
+
             try:
-                return QuestionList.model_validate_json(content).questions
+                return QuestionList.model_validate_json(cleaned).questions
             except Exception as e:
                 logger.warning(f"Failed to parse as QuestionList, trying raw list: {e}")
-                # Fallback: some providers ignore the wrapper schema and return either a bare list
-                # of questions or a single question object. Normalize both to a list.
-                data = json.loads(content)
+                # Fallback: some providers ignore the wrapper schema and return either a
+                # bare list of questions or a single question object. Normalize both.
+                try:
+                    data = json.loads(cleaned)
+                except json.JSONDecodeError:
+                    raise ValueError(
+                        "AI 模型返回的内容不是合法 JSON，无法解析为题目。"
+                        f"返回内容开头：{cleaned[:200]!r}"
+                    ) from e
                 if isinstance(data, dict):
                     questions = data.get("questions")
                     data = questions if isinstance(questions, list) else [data]

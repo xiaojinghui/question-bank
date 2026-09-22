@@ -1,9 +1,10 @@
 import logging
+import uuid
 from pathlib import Path
 from typing import BinaryIO, Optional
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.services.importing.extract import AIExtractor, ExtractionStrategy, TemplateExtractor
-from app.services.importing.ingest import DocxIngestor, ImageIngestor, MarkdownArchiveIngestor, MarkdownIngestor
+from app.services.importing.ingest import DocxIngestor, ImageIngestor, MarkdownArchiveIngestor, MarkdownIngestor, PdfIngestor
 
 logger = logging.getLogger(__name__)
 
@@ -16,6 +17,7 @@ class DocProcessor:
         self._markdown_ingestor = MarkdownIngestor()
         self._markdown_archive_ingestor = MarkdownArchiveIngestor()
         self._image_ingestor = ImageIngestor()
+        self._pdf_ingestor = PdfIngestor()
 
     def _extractor_for(self, method: str) -> ExtractionStrategy:
         return self._template_extractor if method == "structured" else self._ai_extractor
@@ -95,6 +97,44 @@ class DocProcessor:
         return {
             "task_id": doc.task_id,
             "content": doc.markdown,
+            "questions": extracted_questions,
+        }
+
+    async def ingest_pdf(self, file_path: Path, *, task_id: str = None):
+        return await self._pdf_ingestor.ingest(file_path, task_id=task_id)
+
+    async def process_pdf(
+        self,
+        file_path: Path,
+        db: AsyncSession = None,
+        *,
+        task_id: str = None,
+        mode: str = "extract",
+        subject_id: Optional[int] = None,
+        images: list[bytes] | None = None,
+        filename: str | None = None,
+    ) -> dict:
+        """Extract questions from PDF pages, or from an already-rendered page subset."""
+        image_urls: list[str] = []
+        task_id = task_id or str(uuid.uuid4())
+        if images is None:
+            doc = await self.ingest_pdf(file_path, task_id=task_id)
+            task_id = doc.task_id
+            images = doc.images
+            image_urls = doc.image_urls
+            filename = filename or doc.filename
+
+        extracted_questions = await self._ai_extractor.extract(
+            "",
+            db,
+            images=images,
+            filename=filename,
+            mode=mode,
+            subject_id=subject_id,
+        )
+        return {
+            "task_id": task_id,
+            "image_urls": image_urls,
             "questions": extracted_questions,
         }
 

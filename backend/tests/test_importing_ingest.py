@@ -4,6 +4,7 @@ import io
 import zipfile
 
 import pytest
+import pymupdf
 
 from app.core.config import settings
 from app.services.importing.ingest import (
@@ -11,6 +12,7 @@ from app.services.importing.ingest import (
     ImageIngestor,
     MarkdownArchiveIngestor,
     MarkdownIngestor,
+    PdfIngestor,
     extract_archive_and_rewrite,
 )
 
@@ -31,6 +33,32 @@ async def test_image_ingestor_returns_bytes_and_public_url():
     assert doc.image_data == b"\x89PNG-bytes"
     assert doc.image_url == "/static/media/img-unit/uploaded_image.png"
     assert (settings.MEDIA_DIR / "img-unit" / "uploaded_image.png").exists()
+
+
+async def test_pdf_ingestor_renders_pages_and_returns_public_urls(tmp_path):
+    pdf_path = tmp_path / "source.pdf"
+    with pymupdf.open() as document:
+        for page_number in range(1, 4):
+            page = document.new_page(width=200, height=100)
+            page.insert_text((20, 20), f"Page {page_number}")
+        document.save(pdf_path)
+
+    doc = await PdfIngestor().ingest(pdf_path, task_id="pdf-unit")
+
+    assert doc.task_id == "pdf-unit"
+    assert doc.filename == "source.pdf"
+    assert doc.markdown == ""
+    assert doc.image_data is None
+    assert len(doc.images) == 3
+    assert doc.image_urls == [
+        "/static/media/pdf-unit/page-1.png",
+        "/static/media/pdf-unit/page-2.png",
+        "/static/media/pdf-unit/page-3.png",
+    ]
+    for page_number in range(1, 4):
+        rendered = settings.MEDIA_DIR / "pdf-unit" / f"page-{page_number}.png"
+        assert rendered.read_bytes() == doc.images[page_number - 1]
+        assert rendered.read_bytes().startswith(b"\x89PNG")
 
 
 async def test_docx_ingestor_rewrites_media_paths(monkeypatch, tmp_path):
@@ -142,4 +170,3 @@ async def test_markdown_archive_ingestor_concatenates_md(tmp_path):
     assert doc.filename == "archive.zip"
     # 按包内路径序拼接:a.md 在 b.md 前。
     assert doc.markdown == "first\n\nsecond"
-

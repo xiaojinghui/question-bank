@@ -4,6 +4,7 @@ import json
 import sys
 from pathlib import Path
 from datetime import datetime, timezone
+from typing import Optional
 from sqlalchemy import select, update, func, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -25,6 +26,95 @@ logging.basicConfig(
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
 )
 logger = logging.getLogger(__name__)
+
+
+PDF_BATCH_SIZE = 3
+
+
+def _pdf_page_batches(page_count: int) -> list[list[int]]:
+    return [
+        list(range(start, min(start + PDF_BATCH_SIZE, page_count)))
+        for start in range(0, page_count, PDF_BATCH_SIZE)
+    ]
+
+
+async def _extract_pdf_batch(
+    *,
+    file_path: Path,
+    db: AsyncSession,
+    task_id: str,
+    filename: str,
+    mode: str,
+    subject_id: Optional[int],
+    images: list[bytes],
+    page_numbers: list[int],
+) -> tuple[list[dict], list[dict]]:
+    try:
+        result = await doc_processor.process_pdf(
+            file_path,
+            db,
+            task_id=task_id,
+            mode=mode,
+            subject_id=subject_id,
+            images=images,
+            filename=filename,
+        )
+        return result.get("questions", []), []
+    except Exception as exc:
+        if "429" in str(exc) or "RESOURCE_EXHAUSTED" in str(exc):
+            raise
+
+        if len(images) == 1:
+            return [], [{"pages": page_numbers, "error": str(exc)}]
+
+        split_at = (len(images) + 1) // 2
+        left_questions, left_failures = await _extract_pdf_batch(
+            file_path=file_path,
+            db=db,
+            task_id=task_id,
+            filename=filename,
+            mode=mode,
+            subject_id=subject_id,
+            images=images[:split_at],
+            page_numbers=page_numbers[:split_at],
+        )
+        right_questions, right_failures = await _extract_pdf_batch(
+            file_path=file_path,
+            db=db,
+            task_id=task_id,
+            filename=filename,
+            mode=mode,
+            subject_id=subject_id,
+            images=images[split_at:],
+            page_numbers=page_numbers[split_at:],
+        )
+        return left_questions + right_questions, left_failures + right_failures
+
+
+async def _write_pdf_progress(
+    db: AsyncSession,
+    task: ImportTask,
+    *,
+    batch: int,
+    total_batches: int,
+    questions_so_far: int,
+    failed_batches: list[dict],
+) -> None:
+    task.result_summary = json.dumps(
+        {
+            "stage": "processing",
+            "batch": batch,
+            "total_batches": total_batches,
+            "questions_so_far": questions_so_far,
+            "failed_batches": failed_batches,
+        },
+        ensure_ascii=False,
+    )
+    task.updated_at = datetime.now(timezone.utc)
+    db.add(task)
+    await db.commit()
+    await db.refresh(task)
+
 
 async def process_task(db: AsyncSession, task: ImportTask):
     try:
@@ -53,6 +143,8 @@ async def process_task(db: AsyncSession, task: ImportTask):
                 subject_id = user.last_active_subject_id or user.subject_id
 
         result = None
+        pdf_failed_batches = []
+        pdf_batch_count = None
         if task.file_type == 'docx':
             import uuid
             proc_task_id = str(uuid.uuid4())
@@ -62,6 +154,54 @@ async def process_task(db: AsyncSession, task: ImportTask):
             import uuid
             proc_task_id = str(uuid.uuid4())
             result = await doc_processor.process_markdown(content, db=db, filename=task.original_filename, task_id=proc_task_id, mode=task.mode or "extract", subject_id=subject_id)
+        elif task.file_type == 'pdf':
+            import uuid
+            proc_task_id = str(uuid.uuid4())
+            pdf_doc = await doc_processor.ingest_pdf(
+                file_path, task_id=proc_task_id
+            )
+            if not pdf_doc.images:
+                raise ValueError("PDF does not contain any pages")
+
+            batches = _pdf_page_batches(len(pdf_doc.images))
+            pdf_batch_count = len(batches)
+            extracted_questions = []
+            await _write_pdf_progress(
+                db,
+                task,
+                batch=0,
+                total_batches=pdf_batch_count,
+                questions_so_far=0,
+                failed_batches=pdf_failed_batches,
+            )
+
+            for batch_number, page_numbers in enumerate(batches, start=1):
+                batch_questions, batch_failures = await _extract_pdf_batch(
+                    file_path=file_path,
+                    db=db,
+                    task_id=proc_task_id,
+                    filename=task.original_filename,
+                    mode=task.mode or "extract",
+                    subject_id=subject_id,
+                    images=[pdf_doc.images[index] for index in page_numbers],
+                    page_numbers=page_numbers,
+                )
+                extracted_questions.extend(batch_questions)
+                pdf_failed_batches.extend(batch_failures)
+                await _write_pdf_progress(
+                    db,
+                    task,
+                    batch=batch_number,
+                    total_batches=pdf_batch_count,
+                    questions_so_far=len(extracted_questions),
+                    failed_batches=pdf_failed_batches,
+                )
+
+            result = {
+                "task_id": proc_task_id,
+                "image_urls": pdf_doc.image_urls,
+                "questions": extracted_questions,
+            }
             
         if result:
             # Save questions via the shared importer (same path as /questions/batch-legacy).
@@ -79,13 +219,22 @@ async def process_task(db: AsyncSession, task: ImportTask):
                 defaults=defaults,
             )
 
-            task.result_summary = json.dumps(
-                {
-                    "count": report.saved_count,
-                    "failed": report.failed_count,
-                    "proc_task_id": result.get("task_id"),
-                }
-            )
+            result_summary = {
+                "count": report.saved_count,
+                "failed": report.failed_count,
+                "proc_task_id": result.get("task_id"),
+            }
+            if task.file_type == "pdf":
+                result_summary.update(
+                    {
+                        "stage": "completed",
+                        "batch": pdf_batch_count,
+                        "total_batches": pdf_batch_count,
+                        "questions_so_far": len(questions_data),
+                        "failed_batches": pdf_failed_batches,
+                    }
+                )
+            task.result_summary = json.dumps(result_summary, ensure_ascii=False)
             task.status = ImportTaskStatus.COMPLETED
             logger.info(
                 f"Task {task.id} completed. Saved {report.saved_count} questions, "
