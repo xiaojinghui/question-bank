@@ -172,9 +172,27 @@ def start_worker() -> None:
     from app.tray import ensure_std_streams
 
     ensure_std_streams()
-    from app import worker
+    try:
+        from app import worker
 
-    worker.main()
+        worker.main()
+    except BaseException:
+        import traceback
+
+        print("[worker] FATAL startup failure:", file=sys.stderr, flush=True)
+        traceback.print_exc(file=sys.stderr)
+        # 持久化崩溃堆栈到 /data，供事后诊断（worker 在容器里静默死掉时，
+        # HF 日志难以取到，这里落盘一份）。
+        try:
+            from app.core.config import settings
+
+            crash_path = settings.DATA_DIR / "worker-crash.log"
+            with open(crash_path, "a", encoding="utf-8") as f:
+                f.write("\n=== worker fatal ===\n")
+                traceback.print_exc(file=f)
+        except Exception:
+            pass
+        raise
 
 
 def run_server() -> None:

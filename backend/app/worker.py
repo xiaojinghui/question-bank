@@ -278,18 +278,22 @@ async def wait_for_schema() -> None:
 
 async def worker():
     logger.info("Worker started, initializing...")
+    # 直打 stderr，确保 HF 容器日志一定能看到（绕过 logging 缓冲）。
+    print("[worker] Worker started, initializing...", file=sys.stderr, flush=True)
 
     # In a packaged desktop build the worker is spawned before the first-run
     # setup wizard has picked a database. Wait until the app is configured
     # before touching the DB or the embedding model.
     while not is_configured():
         logger.info("Worker: database not configured yet, waiting for setup...")
+        print("[worker] db not configured yet, waiting...", file=sys.stderr, flush=True)
         await asyncio.sleep(5)
 
     # A configured URL does not guarantee the schema exists yet: migrations may
     # still be running in another process. Wait for the tables before touching
     # the DB or the embedding model (which reads ``system_settings``).
     await wait_for_schema()
+    print("[worker] schema ready, entering main loop...", file=sys.stderr, flush=True)
 
     # Initialize Embedding Function
     try:
