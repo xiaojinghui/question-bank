@@ -308,6 +308,13 @@ async def worker():
     # 直打 stderr，确保 HF 容器日志一定能看到（绕过 logging 缓冲）。
     print("[worker] Worker started, initializing...", file=sys.stderr, flush=True)
 
+    # 最早阶段心跳：只要 worker() 被执行，就尝试写（DB 未 ready 时静默跳过）。
+    try:
+        async with SessionLocal() as db:
+            await _heartbeat(db, "worker_started")
+    except Exception:
+        pass
+
     # In a packaged desktop build the worker is spawned before the first-run
     # setup wizard has picked a database. Wait until the app is configured
     # before touching the DB or the embedding model.

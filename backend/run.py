@@ -239,7 +239,13 @@ def run_server() -> None:
             print(f"[launcher] initial admin setup failed: {exc}", file=sys.stderr)
 
     # Background worker (resilient: it waits internally until configured).
-    proc = multiprocessing.Process(target=start_worker, daemon=True)
+    # NOTE: run as a daemon *thread* rather than a multiprocessing child.
+    # HF Spaces' Docker runtime (gVisor/runsc) has historically been flaky with
+    # fork(), and a silently-dead child leaves import tasks stuck in 'pending'
+    # with no reachable logs. asyncio.run() creates its own loop in the thread,
+    # so the worker is fully self-contained and shares the parent's stdout/stderr
+    # (visible in HF logs) instead of forking.
+    proc = threading.Thread(target=start_worker, name="qb-worker", daemon=True)
     proc.start()
 
     if open_ui:
