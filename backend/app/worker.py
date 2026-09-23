@@ -2,6 +2,7 @@ import asyncio
 import logging
 import json
 import sys
+import time
 from pathlib import Path
 from datetime import datetime, timezone
 from typing import Optional
@@ -276,6 +277,32 @@ async def wait_for_schema() -> None:
             await asyncio.sleep(5)
 
 
+async def _heartbeat(db: AsyncSession, stage: str, detail: str = "") -> None:
+    """写 worker 启动阶段心跳到 system_settings，供 API 层诊断。
+
+    心跳失败（如 DB 未就绪）不抛异常——诊断本身不能影响 worker 生命周期。
+    """
+    try:
+        from app.crud.crud_system_setting import system_setting
+        from app.schemas.system_setting import SystemSettingCreate
+
+        existing = await system_setting.get_by_key(db, "WORKER_HEARTBEAT")
+        value = f"{stage}|{detail}|{int(time.time())}"
+        if existing:
+            existing.value = value
+            db.add(existing)
+        else:
+            await system_setting.create(
+                db, obj_in=SystemSettingCreate(
+                    key="WORKER_HEARTBEAT", value=value,
+                    description="worker startup heartbeat for diagnostics",
+                )
+            )
+        await db.commit()
+    except Exception as exc:
+        logger.warning(f"heartbeat write failed ({stage}): {exc}")
+
+
 async def worker():
     logger.info("Worker started, initializing...")
     # 直打 stderr，确保 HF 容器日志一定能看到（绕过 logging 缓冲）。
@@ -294,6 +321,8 @@ async def worker():
     # the DB or the embedding model (which reads ``system_settings``).
     await wait_for_schema()
     print("[worker] schema ready, entering main loop...", file=sys.stderr, flush=True)
+    async with SessionLocal() as db:
+        await _heartbeat(db, "schema_ready")
 
     # Initialize Embedding Function
     try:
@@ -301,8 +330,12 @@ async def worker():
         logger.info("Embedding function initialized.")
     except Exception as e:
         logger.error(f"Failed to initialize embedding function: {e}")
+    async with SessionLocal() as db:
+        await _heartbeat(db, "embedding_ready")
 
     logger.info("Worker waiting for tasks...")
+    async with SessionLocal() as db:
+        await _heartbeat(db, "main_loop")
     # SQLite does not support ``SELECT ... FOR UPDATE SKIP LOCKED``. In the
     # single-writer SQLite (desktop) case there is only one worker anyway, so
     # row-level locking is unnecessary; on MySQL we keep SKIP LOCKED so multiple
