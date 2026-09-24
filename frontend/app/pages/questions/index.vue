@@ -136,6 +136,7 @@ watch(
 )
 
 const queryParams = computed(() => {
+  const viewingImportedQuestions = Boolean(filters.import_task_id || filters.import_task_name)
   const params: Record<string, any> = {
     page: page.value,
     size: pageSize.value
@@ -143,7 +144,13 @@ const queryParams = computed(() => {
   if (filters.id) {
     params.id = filters.id
   } else {
-    if (filters.subject_id && filters.subject_id !== '0') params.subject_id = filters.subject_id
+    if (
+      !viewingImportedQuestions &&
+      filters.subject_id &&
+      filters.subject_id !== '0'
+    ) {
+      params.subject_id = filters.subject_id
+    }
   }
   
   if (filters.knowledge_point_ids && filters.knowledge_point_ids.length > 0) params.knowledge_point_ids = filters.knowledge_point_ids

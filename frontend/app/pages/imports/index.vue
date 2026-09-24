@@ -407,6 +407,11 @@ const getFailedBatchCount = (summaryJson?: string) => {
         return 0
     }
 }
+
+const canRetryTask = (task: ImportTask) => {
+    if (['failed', 'cancelled'].includes(task.status)) return true
+    return task.status === 'completed' && getResultCount(task.result_summary) === 0
+}
 </script>
 
 <template>
@@ -680,7 +685,7 @@ const getFailedBatchCount = (summaryJson?: string) => {
                                     </Button>
 
                                     <!-- Actions for Failed/Cancelled -->
-                                    <Button v-if="['failed', 'cancelled'].includes(task.status)" 
+                                    <Button v-if="canRetryTask(task)"
                                         variant="ghost" size="icon" @click="retryTask(task.id)" title="重试">
                                         <RefreshCw class="h-4 w-4 text-blue-500" />
                                     </Button>
