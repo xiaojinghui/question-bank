@@ -15,7 +15,8 @@ from app.services.ai_provider import get_ai_provider
 from app.services.structured_parser import parse_structured
 
 from .enrich import KnowledgePointEnricher
-from .image_mask import mask_images, restore_images
+from .image_mask import mask_images, restore_figures, restore_images
+from .ingest import FigureImage
 from .prompt import PromptBuilder
 from .provider_config import resolve_active_provider
 
@@ -32,6 +33,7 @@ class ExtractionStrategy(Protocol):
         *,
         image_data: bytes | None = None,
         images: list[bytes] | None = None,
+        figures: list[FigureImage] | None = None,
         filename: str | None = None,
         mode: str = "extract",
         subject_id: Optional[int] = None,
@@ -69,6 +71,7 @@ class AIExtractor:
         *,
         image_data: bytes | None = None,
         images: list[bytes] | None = None,
+        figures: list[FigureImage] | None = None,
         filename: str | None = None,
         mode: str = "extract",
         subject_id: Optional[int] = None,
@@ -91,17 +94,35 @@ class AIExtractor:
         if not has_images and content:
             masked_content, image_map = mask_images(content)
 
+        # PDF 题图:小图按随附顺序编号 @@FIG1@@/@@FIG2@@/…,还原成 ![图](url)。
+        # 页码只随 legend 提示模型(便于跨页对齐),不进入占位符本身。
+        fig_items: list[tuple[str, bytes, int]] = []
+        fig_map: dict[str, str] = {}
+        if has_images and figures:
+            for index, figure in enumerate(figures, start=1):
+                placeholder = f"@@FIG{index}@@"
+                fig_items.append((placeholder, figure.data, figure.page))
+                fig_map[placeholder] = f"![图]({figure.url})"
+
         final_content = masked_content
         if filename:
             final_content = f"文件名: {filename}\n\n{masked_content}"
 
         try:
             questions = await provider.extract_questions(
-                final_content, image_data, images=images, config=config
+                final_content,
+                image_data,
+                images=images,
+                config=config,
+                figs=fig_items or None,
             )
             # 文本路径无论是否遮罩到图片都跑还原,以清掉 AI 凭空写出的裸露占位符;视觉路径不涉及。
             if not has_images:
                 questions = self._restore_images(questions, image_map)
+                # 文本路径不应出现 PDF 题图占位符,兜底清空,避免裸 @@FIGn@@ 落库。
+                questions = self._restore_figures(questions, {})
+            else:
+                questions = self._restore_figures(questions, fig_map)
             await self.enricher.enrich(
                 questions, subject_id=subject_id, provider=provider, config=config
             )
@@ -130,6 +151,31 @@ class AIExtractor:
             )
         return [AIQuestion(**item) for item in restored]
 
+    @staticmethod
+    def _restore_figures(
+        questions: list[AIQuestion], fig_map: dict[str, str]
+    ) -> list[AIQuestion]:
+        """把视觉路径里的 @@FIGn@@ 占位符换回题图 token(编号容错 + 清空多余占位符)。
+
+        策略与 ``_restore_images`` 一致,但用 PDF 题图自己的映射,不吃文档图片的 ``@@IMGn@@``。
+        传空映射时等价于清空所有 @@FIGn@@。
+        """
+        if not questions and not fig_map:
+            return questions
+        dumped = [q.model_dump() for q in questions]
+        restored, dropped, unresolved = restore_figures(dumped, fig_map)
+        if dropped:
+            logger.warning(
+                "AI extraction referenced %d more figure placeholder(s) than exist; extras stripped",
+                dropped,
+            )
+        if unresolved:
+            logger.warning(
+                "AI extraction result is missing %d/%d figure placeholder(s)",
+                unresolved, len(fig_map),
+            )
+        return [AIQuestion(**item) for item in restored]
+
 
 class TemplateExtractor:
     """确定性、无 AI 的标签模板解析(【题目】【选项】【答案】…)。忽略图像/学科。"""
@@ -141,6 +187,7 @@ class TemplateExtractor:
         *,
         image_data: bytes | None = None,
         images: list[bytes] | None = None,
+        figures: list[FigureImage] | None = None,
         filename: str | None = None,
         mode: str = "extract",
         subject_id: Optional[int] = None,

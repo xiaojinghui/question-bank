@@ -1,5 +1,5 @@
 from abc import ABC, abstractmethod
-from typing import List, Dict, Optional, AsyncGenerator, Any, Union
+from typing import List, Dict, Optional, AsyncGenerator, Any, Tuple, Union
 import json
 import logging
 import asyncio
@@ -31,6 +31,26 @@ def _image_mime_type(image_data: bytes) -> str:
     if image_data.startswith(b"RIFF") and image_data[8:12] == b"WEBP":
         return "image/webp"
     return "image/png"
+
+
+def _figure_legend(page_count: int, fig_items: List[Tuple[str, bytes, int]]) -> str:
+    """视觉路径的题图编号说明:让模型知道随附小图与 @@FIGn@@ 编号、所属页的对应关系。
+
+    页码只出现在这段说明文字里(如 ``@@FIG1@@（第2页）``),**不会**进入占位符本身,避免模型把
+    「（第2页）」一起抄进题干。题图小图只在 PDF 视觉路径下随附;``fig_items`` 为空时返回空串,
+    不影响现有文本/单图路径。
+    """
+    if not fig_items:
+        return ""
+    labels = "、".join(
+        f"{label}（第{page}页）" for label, _, page in fig_items
+    )
+    prefix = f"消息中前 {page_count} 张图片是整页截图，" if page_count else ""
+    return (
+        f"\n\n注意：{prefix}随后按顺序附有 {len(fig_items)} 张题图小图，"
+        f"依次对应编号 {labels}。若某题引用了这些题图，请在题干对应位置写上对应编号；"
+        "未随附小图的页内图形不需要编号。"
+    )
 
 
 class ToolCall(BaseModel):
@@ -71,6 +91,7 @@ class AIProvider(ABC):
         image_data: bytes = None,
         config: Dict[str, str] = None,
         images: Optional[List[bytes]] = None,
+        figs: Optional[List[Tuple[str, bytes, int]]] = None,
     ) -> List[AIQuestion]:
         """
         Extract questions from text content or image.
@@ -79,6 +100,8 @@ class AIProvider(ABC):
             content: Text content to process
             image_data: Optional single image bytes
             images: Optional multiple image bytes
+            figs: PDF 视觉路径的题图小图,元素为 (占位符编号, 图片字节, 页码),
+                按序附在页图之后;页码仅用于说明文字,不进入占位符
             config: Dictionary containing provider-specific configuration (API keys, models, etc.)
             
         Returns:
@@ -339,6 +362,7 @@ class GeminiProvider(AIProvider):
         image_data: bytes = None,
         config: Dict[str, str] = None,
         images: Optional[List[bytes]] = None,
+        figs: Optional[List[Tuple[str, bytes, int]]] = None,
     ) -> List[AIQuestion]:
         try:
             from google import genai
@@ -378,16 +402,20 @@ class GeminiProvider(AIProvider):
         if not image_items and image_data:
             image_items = [image_data]
 
-        if image_items:
+        fig_items = list(figs or [])
+        vision_items = [*image_items, *(data for _, data, _ in fig_items)]
+
+        if vision_items:
             model_name = config.get("MODEL_NAME", "gemini-2.0-flash-exp") # Updated default or keep existing
             prompt_text = prompt_template.replace("{content}", "")
+            prompt_text += _figure_legend(len(image_items), fig_items)
             contents = [
                 prompt_text,
                 *[
                     types.Part.from_bytes(
                         data=image, mime_type=_image_mime_type(image)
                     )
-                    for image in image_items
+                    for image in vision_items
                 ],
             ]
         else:
@@ -694,6 +722,7 @@ class OpenAIProvider(AIProvider):
         image_data: bytes = None,
         config: Dict[str, str] = None,
         images: Optional[List[bytes]] = None,
+        figs: Optional[List[Tuple[str, bytes, int]]] = None,
     ) -> List[AIQuestion]:
         try:
             from openai import AsyncOpenAI
@@ -736,8 +765,11 @@ class OpenAIProvider(AIProvider):
             if not image_items and image_data:
                 image_items = [image_data]
 
-            if image_items:
-                logger.debug(f"Preparing OpenAI request with {len(image_items)} image(s)")
+            fig_items = list(figs or [])
+            vision_items = [*image_items, *(data for _, data, _ in fig_items)]
+
+            if vision_items:
+                logger.debug(f"Preparing OpenAI request with {len(vision_items)} image(s)")
                 import base64
 
                 if "{content}" in prompt_template:
@@ -746,9 +778,10 @@ class OpenAIProvider(AIProvider):
                     )
                 else:
                     prompt_text = prompt_template
+                prompt_text += _figure_legend(len(image_items), fig_items)
 
                 image_parts = []
-                for image in image_items:
+                for image in vision_items:
                     mime_type = _image_mime_type(image)
                     base64_image = base64.b64encode(image).decode('utf-8')
                     image_parts.append({

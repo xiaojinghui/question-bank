@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import glob
+import logging
 import re
 import shutil
 import uuid
@@ -20,6 +21,17 @@ import pypandoc
 
 from app.core.config import settings
 
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class FigureImage:
+    """一张题图:所属页(1 起)、裁剪后的 PNG 字节、公开访问 URL。"""
+
+    page: int
+    data: bytes
+    url: str
+
 
 @dataclass
 class CanonicalDoc:
@@ -30,6 +42,17 @@ class CanonicalDoc:
     image_url: Optional[str] = None          # 图像源的公开访问 URL
     images: List[bytes] = field(default_factory=list)       # PDF 等多页视觉源
     image_urls: List[str] = field(default_factory=list)     # 多图源的公开访问 URL
+    figures: List[FigureImage] = field(default_factory=list)  # PDF 页内裁剪出的题图(按页序)
+
+    @property
+    def fig_urls(self) -> List[str]:
+        """题图的公开 URL,按页内出现顺序排列。"""
+        return [figure.url for figure in self.figures]
+
+    @property
+    def fig_pages(self) -> List[int]:
+        """每张题图所属页码(1 起),与 ``fig_urls`` 一一对应。"""
+        return [figure.page for figure in self.figures]
 
 
 def _ensure_task_id(task_id: Optional[str]) -> str:
@@ -253,6 +276,173 @@ class ImageIngestor:
         )
 
 
+# --- PDF 题图区域定位与裁剪 ----------------------------------------------------
+#
+# PDF 走「整页渲染 + 视觉模型」路线,内嵌题图(高中数学函数图/几何图)不会单独落库,题干因此
+# 无法引用图片。这里在整页渲染之外,再定位页内题图区域并高分辨率裁剪为独立 PNG,供题干以
+# ``![](/static/media/{task_id}/fig-{page}-{n}.png)`` 引用。
+#
+# 双通道定位:
+# - 矢量通道 ``page.get_drawings()``(**best-effort,未验证**):题图若是矢量绘制,取每个 path 的
+#   rect 作候选。已知样本(专题07 函数.pdf)的 drawing 全是表格线/表格底纹/数学字形,没有真正的
+#   矢量题图,该通道尚无实证,仅作兜底保留,本轮不对其阈值调优。该通道已与位图通道对称应用
+#   线段过滤、装饰横幅过滤、尺寸下限与底纹过滤。
+# - 位图通道 ``page.get_image_info()``:题图若是位图,取每个 image 的 bbox 作候选。
+#
+# 候选过滤(避免把表格线/表格底纹/数学字形/装饰页眉误当题图):
+# - 任一边 < ``_LINE_MAX_SIDE`` pt 的 path 视为线/边框(表格分隔线、坐标轴、下划线),剔除。
+# - 均匀浅色填充的 path 视为背景底纹(如表格单元格底纹),剔除。
+# - 尺寸小于题图下限的候选剔除(数学字形矢量填充、页边图标)。
+# - 宽而扁的装饰横幅(页眉/页脚图,宽高比 ≥ ``_BANNER_ASPECT_RATIO`` 且短边 <
+#   ``_BANNER_MAX_SHORT_SIDE`` pt)剔除,避免其抢占题图编号、让题干显示错图。
+# - 覆盖整页超过 ``_MAX_PAGE_FRACTION`` 的候选剔除(整页背景)。
+# 过滤后的候选按「外扩 ``_MERGE_TOLERANCE`` pt 后是否相交」聚合,拼合同一题图散落的线条/曲线
+# 片段而不会粘连相邻题图;合并结果再向外留白 ``_PAD`` pt,单页最多保留面积最大的 6 张。
+_LINE_MAX_SIDE = 4.0
+_MIN_FIGURE_SHORT_SIDE = 12.0
+_MIN_FIGURE_LONG_SIDE = 48.0
+_MERGE_TOLERANCE = 2.0
+_PAD = 8.0
+_MAX_FIGURES_PER_PAGE = 6
+_MAX_PAGE_FRACTION = 0.9
+_SHADING_MIN_CHANNEL = 0.8
+_FIGURE_SCALE = 2.0
+# 装饰横幅判定:页眉/页脚横幅又宽又扁(样本页 1/2 为 253x51、254x53pt,宽高比约 5)。
+_BANNER_ASPECT_RATIO = 4.0
+_BANNER_MAX_SHORT_SIDE = 60.0
+
+
+def locate_figure_regions(page, *, max_figures: int = _MAX_FIGURES_PER_PAGE) -> list:
+    """定位单页题图区域,返回按页内位置排序的 ``pymupdf.Rect`` 列表(已含留白)。"""
+    import pymupdf
+
+    page_rect = page.rect
+    page_area = abs(page_rect.get_area()) or 1.0
+
+    def _inflate(rect, amount):
+        return pymupdf.Rect(
+            rect.x0 - amount, rect.y0 - amount, rect.x1 + amount, rect.y1 + amount
+        )
+
+    def _is_shading(drawing) -> bool:
+        fill = drawing.get("fill")
+        if not fill:
+            return False
+        try:
+            return min(fill) >= _SHADING_MIN_CHANNEL
+        except TypeError:
+            return False
+
+    def _is_figure_sized(rect) -> bool:
+        return (
+            max(rect.width, rect.height) >= _MIN_FIGURE_LONG_SIDE
+            and min(rect.width, rect.height) >= _MIN_FIGURE_SHORT_SIDE
+        )
+
+    def _is_decorative_banner(rect) -> bool:
+        """宽而扁的装饰横幅(页眉/页脚图):宽高比大且短边不足以承载题图内容。"""
+        short_side = min(rect.width, rect.height)
+        long_side = max(rect.width, rect.height)
+        if short_side <= 0:
+            return False
+        return (
+            long_side / short_side >= _BANNER_ASPECT_RATIO
+            and short_side < _BANNER_MAX_SHORT_SIDE
+        )
+
+    page_number = page.number + 1
+    candidates = []
+    for drawing in page.get_drawings():
+        rect = drawing.get("rect")
+        if rect is None:
+            continue
+        if min(rect.width, rect.height) < _LINE_MAX_SIDE:
+            continue
+        # 矢量描边画出的装饰横幅同样剔除,与位图通道保持对称。
+        if _is_decorative_banner(rect):
+            continue
+        if _is_shading(drawing) or not _is_figure_sized(rect):
+            continue
+        candidates.append(pymupdf.Rect(rect))
+
+    for info in page.get_image_info():
+        bbox = info.get("bbox")
+        if not bbox:
+            continue
+        rect = pymupdf.Rect(bbox)
+        reason = None
+        if rect.is_empty:
+            reason = "empty_bbox"
+        elif not _is_figure_sized(rect):
+            reason = "below_figure_size"
+        elif _is_decorative_banner(rect):
+            reason = "decorative_banner"
+        elif abs(rect.get_area()) >= _MAX_PAGE_FRACTION * page_area:
+            reason = "page_background"
+        if reason is not None:
+            logger.debug(
+                "PDF page %s bitmap candidate rejected (%s): bbox=%s",
+                page_number,
+                reason,
+                tuple(round(value, 1) for value in bbox),
+            )
+            continue
+        candidates.append(rect)
+
+    if not candidates:
+        return []
+
+    merged = [pymupdf.Rect(candidate) for candidate in candidates]
+    changed = True
+    while changed:
+        changed = False
+        combined: list = []
+        for rect in merged:
+            for index, existing in enumerate(combined):
+                if _inflate(rect, _MERGE_TOLERANCE).intersects(
+                    _inflate(existing, _MERGE_TOLERANCE)
+                ):
+                    combined[index] = existing | rect
+                    changed = True
+                    break
+            else:
+                combined.append(rect)
+        merged = combined
+
+    regions = []
+    for rect in merged:
+        padded = _inflate(rect, _PAD) & page_rect
+        if padded.is_empty:
+            continue
+        if abs(padded.get_area()) >= _MAX_PAGE_FRACTION * page_area:
+            continue
+        regions.append(padded)
+
+    regions.sort(key=lambda r: abs(r.get_area()), reverse=True)
+    regions = regions[:max_figures]
+    # 按页内出现位置(先上后下、先左后右)输出,使 @@FIGn@@ 编号可预期。
+    regions.sort(key=lambda r: (round(r.y0, 1), round(r.x0, 1)))
+    return regions
+
+
+def _crop_figure(page, rect, *, scale: float = _FIGURE_SCALE) -> bytes:
+    """按区域高分辨率重渲染并返回 PNG 字节(144 DPI)。
+
+    裁剪区域为空/无效时返回空字节,由调用方跳过,不抛异常。
+    """
+    import pymupdf
+
+    clip = pymupdf.Rect(rect) & page.rect
+    if clip.is_empty or clip.width < 1 or clip.height < 1:
+        return b""
+    pixmap = page.get_pixmap(
+        clip=clip, matrix=pymupdf.Matrix(scale, scale), alpha=False
+    )
+    if pixmap.width < 1 or pixmap.height < 1:
+        return b""
+    return pixmap.tobytes("png")
+
+
 class PdfIngestor:
     async def ingest(
         self, file_path: Path, *, task_id: Optional[str] = None
@@ -260,7 +450,7 @@ class PdfIngestor:
         """Render PDF pages to PNG files for vision-model extraction."""
         task_id = _ensure_task_id(task_id)
         media_dir = settings.MEDIA_DIR / task_id
-        images, image_urls = await asyncio.to_thread(
+        images, image_urls, figures = await asyncio.to_thread(
             self._render_pages, file_path, media_dir, task_id
         )
         return CanonicalDoc(
@@ -268,11 +458,13 @@ class PdfIngestor:
             filename=file_path.name,
             images=images,
             image_urls=image_urls,
+            figures=figures,
         )
 
     def _render_pages(
         self, file_path: Path, media_dir: Path, task_id: str
-    ) -> tuple[list[bytes], list[str]]:
+    ) -> tuple[list[bytes], list[str], list[FigureImage]]:
+        """整页渲染 + 题图区域裁剪落库,返回 (页图字节, 页图 URL, 题图列表)。"""
         try:
             import pymupdf
         except ImportError as exc:
@@ -281,6 +473,7 @@ class PdfIngestor:
         media_dir.mkdir(parents=True, exist_ok=True)
         images: list[bytes] = []
         image_urls: list[str] = []
+        figures: list[FigureImage] = []
         with pymupdf.open(file_path) as document:
             for page_number, page in enumerate(document, start=1):
                 matrix = pymupdf.Matrix(2, 2)
@@ -290,4 +483,51 @@ class PdfIngestor:
                 image_path.write_bytes(image_data)
                 images.append(image_data)
                 image_urls.append(f"/static/media/{task_id}/page-{page_number}.png")
-        return images, image_urls
+
+                try:
+                    regions = locate_figure_regions(page)
+                except Exception as exc:  # 单页定位失败不应让整份 PDF 导入失败
+                    logger.warning(
+                        "PDF page %d figure detection failed: %s", page_number, exc
+                    )
+                    regions = []
+
+                for figure_index, rect in enumerate(regions, start=1):
+                    # 逐张隔离:单张裁剪/写盘失败只跳过该张,不影响整份 PDF 导入。
+                    try:
+                        figure_data = _crop_figure(page, rect)
+                    except Exception as exc:
+                        logger.warning(
+                            "PDF page %d figure crop failed at %s: %s",
+                            page_number,
+                            tuple(round(value, 1) for value in rect),
+                            exc,
+                        )
+                        continue
+                    if not figure_data:
+                        logger.warning(
+                            "PDF page %d figure crop produced no data at %s; skipped",
+                            page_number,
+                            tuple(round(value, 1) for value in rect),
+                        )
+                        continue
+
+                    figure_name = f"fig-{page_number}-{figure_index}.png"
+                    try:
+                        (media_dir / figure_name).write_bytes(figure_data)
+                    except Exception as exc:
+                        logger.warning(
+                            "PDF page %d figure write failed (%s): %s",
+                            page_number,
+                            figure_name,
+                            exc,
+                        )
+                        continue
+                    figures.append(
+                        FigureImage(
+                            page=page_number,
+                            data=figure_data,
+                            url=f"/static/media/{task_id}/{figure_name}",
+                        )
+                    )
+        return images, image_urls, figures
