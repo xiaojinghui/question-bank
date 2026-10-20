@@ -4,7 +4,14 @@ from pathlib import Path
 from typing import BinaryIO, Optional
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.services.importing.extract import AIExtractor, ExtractionStrategy, TemplateExtractor
-from app.services.importing.ingest import DocxIngestor, ImageIngestor, MarkdownArchiveIngestor, MarkdownIngestor, PdfIngestor
+from app.services.importing.ingest import (
+    DocxIngestor,
+    FigureImage,
+    ImageIngestor,
+    MarkdownArchiveIngestor,
+    MarkdownIngestor,
+    PdfIngestor,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -112,9 +119,13 @@ class DocProcessor:
         mode: str = "extract",
         subject_id: Optional[int] = None,
         images: list[bytes] | None = None,
+        figures: list[FigureImage] | None = None,
         filename: str | None = None,
     ) -> dict:
-        """Extract questions from PDF pages, or from an already-rendered page subset."""
+        """Extract questions from PDF pages, or from an already-rendered page subset.
+
+        ``figures`` 为本次要随页图一起送模型裁剪题图;调用方传 ``images`` 时按批给出。
+        """
         image_urls: list[str] = []
         task_id = task_id or str(uuid.uuid4())
         if images is None:
@@ -122,12 +133,14 @@ class DocProcessor:
             task_id = doc.task_id
             images = doc.images
             image_urls = doc.image_urls
+            figures = doc.figures
             filename = filename or doc.filename
 
         extracted_questions = await self._ai_extractor.extract(
             "",
             db,
             images=images,
+            figures=figures,
             filename=filename,
             mode=mode,
             subject_id=subject_id,

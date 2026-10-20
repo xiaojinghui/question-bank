@@ -23,6 +23,7 @@ async def test_pdf_batch_splits_in_half_until_single_pages(monkeypatch, tmp_path
         subject_id,
         images,
         filename,
+        figures=None,
     ):
         page_numbers = [
             int(image.decode().split("-")[-1]) for image in images
@@ -81,3 +82,54 @@ async def test_pdf_batch_records_single_page_failure(monkeypatch, tmp_path):
 
     assert questions == []
     assert failures == [{"pages": [0], "error": "still truncated"}]
+
+
+async def test_pdf_batch_forwards_figures_grouped_by_their_page(monkeypatch, tmp_path):
+    """题图按 0 起页索引分组:每批只带本批页的题图;自适应降批后按页子集自动重算。
+
+    让 fake 在 len(images) > 1 时抛异常,强制走 3 -> [0,1]+[2] -> [0]+[1]+[2] 的降批路径。
+    """
+    from app.services.importing.ingest import FigureImage
+
+    received = []
+
+    async def fake_process_pdf(
+        file_path, db, *, task_id, mode, subject_id, images, filename, figures=None
+    ):
+        pages = [int(image.decode().split("-")[-1]) for image in images]
+        received.append((pages, [figure.url for figure in (figures or [])]))
+        if len(images) > 1:
+            raise ValueError("JSON truncated")
+        return {"task_id": task_id, "questions": []}
+
+    monkeypatch.setattr(
+        worker_module,
+        "doc_processor",
+        SimpleNamespace(process_pdf=fake_process_pdf),
+    )
+
+    figures_by_page = {
+        0: [FigureImage(page=1, data=b"f1", url="/static/media/t/fig-1-1.png")],
+        1: [FigureImage(page=2, data=b"f2", url="/static/media/t/fig-2-1.png")],
+        2: [FigureImage(page=3, data=b"f3", url="/static/media/t/fig-3-1.png")],
+    }
+
+    await _extract_pdf_batch(
+        file_path=tmp_path / "source.pdf",
+        db=None,
+        task_id="pdf-worker",
+        filename="source.pdf",
+        mode="extract",
+        subject_id=None,
+        images=[b"page-0", b"page-1", b"page-2"],
+        page_numbers=[0, 1, 2],
+        figures_by_page=figures_by_page,
+    )
+
+    assert received == [
+        ([0, 1, 2], ["/static/media/t/fig-1-1.png", "/static/media/t/fig-2-1.png", "/static/media/t/fig-3-1.png"]),
+        ([0, 1], ["/static/media/t/fig-1-1.png", "/static/media/t/fig-2-1.png"]),
+        ([0], ["/static/media/t/fig-1-1.png"]),
+        ([1], ["/static/media/t/fig-2-1.png"]),
+        ([2], ["/static/media/t/fig-3-1.png"]),
+    ]

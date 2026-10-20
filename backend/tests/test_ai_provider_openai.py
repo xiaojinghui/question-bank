@@ -99,3 +99,35 @@ async def test_openai_extract_sends_multiple_images(monkeypatch):
     assert len(result) == 1
     assert user_message["content"][0]["text"].endswith("这组图片")
     assert len(image_parts) == 2
+
+
+async def test_openai_extract_appends_figure_images_after_pages_with_legend(monkeypatch):
+    """PDF 题图小图按序附在页图之后,并在 prompt 里声明 @@FIGn@@ 编号对应关系。"""
+    module = _install_fake_openai(
+        monkeypatch,
+        '{"questions": [{"q_type": "single_choice", "content": "Q"}]}',
+    )
+
+    provider = OpenAIProvider()
+    await provider.extract_questions(
+        "内容",
+        None,
+        images=[b"\x89PNG-page-1"],
+        figs=[
+            ("@@FIG1@@", b"\x89PNG-fig-1", 2),
+            ("@@FIG2@@", b"\x89PNG-fig-2", 5),
+        ],
+        config={"API_KEY": "k"},
+    )
+
+    user_message = module._fake_client.chat.completions.last_kwargs["messages"][1]
+    text = user_message["content"][0]["text"]
+    image_parts = [
+        part for part in user_message["content"] if part["type"] == "image_url"
+    ]
+
+    assert len(image_parts) == 3
+    assert "前 1 张图片是整页截图" in text
+    # 编号带页码便于跨页对齐,页码只出现在说明文字里。
+    assert "@@FIG1@@（第2页）" in text
+    assert "@@FIG2@@（第5页）" in text

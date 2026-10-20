@@ -1,11 +1,13 @@
 """Phase 3 单测:Ingest 阶段(CanonicalDoc 产出、媒体路径归一化)。"""
 
 import io
+import logging
 import zipfile
 
 import pytest
 import pymupdf
 
+import app.services.importing.ingest as ingest_module
 from app.core.config import settings
 from app.services.importing.ingest import (
     DocxIngestor,
@@ -14,6 +16,7 @@ from app.services.importing.ingest import (
     MarkdownIngestor,
     PdfIngestor,
     extract_archive_and_rewrite,
+    locate_figure_regions,
 )
 
 
@@ -170,3 +173,178 @@ async def test_markdown_archive_ingestor_concatenates_md(tmp_path):
     assert doc.filename == "archive.zip"
     # 按包内路径序拼接:a.md 在 b.md 前。
     assert doc.markdown == "first\n\nsecond"
+
+
+def _png_bytes() -> bytes:
+    pixmap = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 8, 8))
+    pixmap.set_rect(pixmap.irect, (10, 20, 30))
+    return pixmap.tobytes("png")
+
+
+def test_locate_figure_regions_keeps_vector_figure_excludes_table_artifacts():
+    """矢量题图被定位;坐标轴细线、表格分隔线、表格浅灰底纹都不入候选。"""
+    with pymupdf.open() as document:
+        page = document.new_page(width=400, height=400)
+        # 矢量题图:直径 120pt 的圆 + 两条穿过它的细坐标轴。
+        page.draw_circle((200, 150), 60, color=(0, 0, 0), width=1)
+        page.draw_line((130, 150), (270, 150), color=(0, 0, 0), width=0.5)
+        page.draw_line((200, 80), (200, 220), color=(0, 0, 0), width=0.5)
+        # 表格:两条分隔线 + 一排浅灰单元格底纹。
+        page.draw_line((30, 300), (370, 300), color=(0, 0, 0), width=0.7)
+        page.draw_line((30, 330), (370, 330), color=(0, 0, 0), width=0.7)
+        for left in (30, 145, 260):
+            page.draw_rect(
+                pymupdf.Rect(left, 300, left + 110, 330),
+                color=None,
+                fill=(0.949, 0.949, 0.949),
+            )
+
+        regions = locate_figure_regions(page)
+
+    assert len(regions) == 1
+    region = regions[0]
+    # 圆(120×120)向外留白 8pt,且区域完全落在表格上方。
+    assert region.x1 - region.x0 == pytest.approx(136.0, abs=0.5)
+    assert region.y1 - region.y0 == pytest.approx(136.0, abs=0.5)
+    assert region.y1 < 300
+
+
+def test_locate_figure_regions_uses_bitmap_bbox_and_drops_page_icons():
+    """位图通道用 get_image_info 的 bbox;页边小图标(过小)不入候选。"""
+    with pymupdf.open() as document:
+        page = document.new_page(width=400, height=400)
+        page.insert_image(pymupdf.Rect(100, 100, 220, 216), stream=_png_bytes())
+        page.insert_image(pymupdf.Rect(20, 20, 46, 47), stream=_png_bytes())
+
+        regions = locate_figure_regions(page)
+
+    assert len(regions) == 1
+    region = regions[0]
+    assert region.x0 == pytest.approx(92.0, abs=0.5)
+    assert region.y0 == pytest.approx(92.0, abs=0.5)
+    assert region.x1 == pytest.approx(228.0, abs=0.5)
+    assert region.y1 == pytest.approx(224.0, abs=0.5)
+
+
+async def test_pdf_ingestor_crops_figures_and_exposes_public_urls(tmp_path):
+    pdf_path = tmp_path / "figures.pdf"
+    with pymupdf.open() as document:
+        page = document.new_page(width=400, height=400)
+        page.insert_text((20, 20), "Page 1")
+        page.insert_image(pymupdf.Rect(100, 100, 220, 216), stream=_png_bytes())
+        document.save(pdf_path)
+
+    doc = await PdfIngestor().ingest(pdf_path, task_id="pdf-fig-crop")
+
+    assert doc.fig_urls == ["/static/media/pdf-fig-crop/fig-1-1.png"]
+    assert doc.fig_pages == [1]
+    assert len(doc.figures) == 1
+    figure = doc.figures[0]
+    assert figure.page == 1
+    assert figure.data.startswith(b"\x89PNG")
+    saved = settings.MEDIA_DIR / "pdf-fig-crop" / "fig-1-1.png"
+    assert saved.read_bytes() == figure.data
+    # 裁剪分辨率高于整页渲染的等效尺寸(120×116pt → 2x → 240×232)。
+    pixmap = pymupdf.Pixmap(figure.data)
+    assert pixmap.width > 200
+    assert pixmap.height > 200
+
+
+async def test_pdf_ingestor_without_figures_keeps_empty_figure_fields(tmp_path):
+    pdf_path = tmp_path / "plain.pdf"
+    with pymupdf.open() as document:
+        page = document.new_page(width=300, height=200)
+        page.insert_text((20, 20), "only text")
+        document.save(pdf_path)
+
+    doc = await PdfIngestor().ingest(pdf_path, task_id="pdf-no-fig")
+
+    assert doc.figures == []
+    assert doc.fig_urls == []
+    assert doc.fig_pages == []
+
+
+def test_locate_figure_regions_drops_decorative_page_banner(caplog):
+    """页眉装饰横幅(宽高比 ~5、短边 51pt)不得抢占题图编号,真图仍被保留。"""
+    with pymupdf.open() as document:
+        page = document.new_page(width=595, height=842)
+        # 页眉横幅:253×51pt,与样本页 1/2 的装饰横幅同形。
+        page.insert_image(pymupdf.Rect(170, 120, 423, 171), stream=_png_bytes())
+        # 真题图:114×106pt。
+        page.insert_image(pymupdf.Rect(90, 400, 204, 506), stream=_png_bytes())
+
+        with caplog.at_level(logging.DEBUG, logger="app.services.importing.ingest"):
+            regions = locate_figure_regions(page)
+
+    assert len(regions) == 1
+    region = regions[0]
+    assert region.y0 == pytest.approx(392.0, abs=0.5)
+    assert region.y1 == pytest.approx(514.0, abs=0.5)
+    # 剔除原因被记录(page / bbox / reason)。
+    rejected = [record.getMessage() for record in caplog.records]
+    assert any("rejected (decorative_banner)" in message for message in rejected)
+    assert any("page 1" in message for message in rejected)
+
+
+def test_locate_figure_regions_keeps_non_banner_wide_figure(caplog):
+    """宽高比 ≥4 但短边足够大(≥60pt)的区域不算装饰横幅,仍作题图候选。"""
+    with pymupdf.open() as document:
+        page = document.new_page(width=595, height=842)
+        page.insert_image(pymupdf.Rect(60, 400, 460, 480), stream=_png_bytes())
+
+        regions = locate_figure_regions(page)
+
+    assert len(regions) == 1
+    assert regions[0].x1 - regions[0].x0 == pytest.approx(416.0, abs=0.5)
+
+
+def test_crop_figure_returns_empty_bytes_for_out_of_page_clip():
+    """裁剪区域与页面无交集时返回空字节,交给调用方跳过。"""
+    with pymupdf.open() as document:
+        page = document.new_page(width=200, height=200)
+        assert ingest_module._crop_figure(page, pymupdf.Rect(300, 300, 400, 400)) == b""
+
+
+async def test_pdf_ingestor_skips_figure_whose_crop_fails(monkeypatch, tmp_path):
+    """单张题图裁剪失败只跳过该张,其余题图照常落库,不影响整份 PDF 导入。"""
+    pdf_path = tmp_path / "figures.pdf"
+    with pymupdf.open() as document:
+        page = document.new_page(width=400, height=400)
+        page.insert_image(pymupdf.Rect(100, 100, 220, 216), stream=_png_bytes())
+        page.insert_image(pymupdf.Rect(100, 260, 220, 376), stream=_png_bytes())
+        document.save(pdf_path)
+
+    real_crop = ingest_module._crop_figure
+    calls = {"count": 0}
+
+    def flaky_crop(page, rect, **kwargs):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            raise RuntimeError("boom")
+        return real_crop(page, rect, **kwargs)
+
+    monkeypatch.setattr(ingest_module, "_crop_figure", flaky_crop)
+
+    doc = await PdfIngestor().ingest(pdf_path, task_id="pdf-crop-fail")
+
+    assert calls["count"] == 2
+    assert len(doc.figures) == 1
+    # 编号按 region 序保持稳定(第 1 张失败,第 2 张仍叫 fig-1-2.png)。
+    assert doc.figures[0].url == "/static/media/pdf-crop-fail/fig-1-2.png"
+    assert (settings.MEDIA_DIR / "pdf-crop-fail" / "fig-1-2.png").exists()
+
+
+def test_locate_figure_regions_drops_vector_banner_but_keeps_vector_figure():
+    """矢量描边横幅(宽高比 ~5、短边 51pt)同样被剔除,与位图通道对称;矢量题图保留。"""
+    with pymupdf.open() as document:
+        page = document.new_page(width=595, height=842)
+        # 仅描边、非填充,因此不会被「浅色底纹」规则剔除,只会被横幅规则剔除。
+        page.draw_rect(pymupdf.Rect(170, 120, 423, 171), color=(0, 0, 0), width=1)
+        page.draw_circle((200, 400), 60, color=(0, 0, 0), width=1)
+
+        regions = locate_figure_regions(page)
+
+    assert len(regions) == 1
+    region = regions[0]
+    assert region.y0 == pytest.approx(332.0, abs=0.5)
+    assert region.y1 == pytest.approx(468.0, abs=0.5)

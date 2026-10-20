@@ -20,6 +20,7 @@ from app.models.user import User
 from app.services.doc_processor import doc_processor
 from app.services.embedding import reload_embedding_function
 from app.services.importing.contracts import ImportDefaults
+from app.services.importing.ingest import FigureImage
 from app.services.importing.normalize import question_importer
 
 logging.basicConfig(
@@ -49,7 +50,13 @@ async def _extract_pdf_batch(
     subject_id: Optional[int],
     images: list[bytes],
     page_numbers: list[int],
+    figures_by_page: dict[int, list[FigureImage]] | None = None,
 ) -> tuple[list[dict], list[dict]]:
+    figures_by_page = figures_by_page or {}
+    # 题图按 0 起页索引分组,自适应降批时按 page_numbers 子集自动重算,无需手工切分。
+    batch_figures = [
+        figure for index in page_numbers for figure in figures_by_page.get(index, [])
+    ]
     try:
         result = await doc_processor.process_pdf(
             file_path,
@@ -58,6 +65,7 @@ async def _extract_pdf_batch(
             mode=mode,
             subject_id=subject_id,
             images=images,
+            figures=batch_figures,
             filename=filename,
         )
         return result.get("questions", []), []
@@ -78,6 +86,7 @@ async def _extract_pdf_batch(
             subject_id=subject_id,
             images=images[:split_at],
             page_numbers=page_numbers[:split_at],
+            figures_by_page=figures_by_page,
         )
         right_questions, right_failures = await _extract_pdf_batch(
             file_path=file_path,
@@ -88,6 +97,7 @@ async def _extract_pdf_batch(
             subject_id=subject_id,
             images=images[split_at:],
             page_numbers=page_numbers[split_at:],
+            figures_by_page=figures_by_page,
         )
         return left_questions + right_questions, left_failures + right_failures
 
@@ -166,6 +176,10 @@ async def process_task(db: AsyncSession, task: ImportTask):
 
             batches = _pdf_page_batches(len(pdf_doc.images))
             pdf_batch_count = len(batches)
+            # 题图按 0 起页索引分组,供每批随页图一起送模型。
+            figures_by_page: dict[int, list[FigureImage]] = {}
+            for figure in pdf_doc.figures:
+                figures_by_page.setdefault(figure.page - 1, []).append(figure)
             extracted_questions = []
             await _write_pdf_progress(
                 db,
@@ -186,6 +200,7 @@ async def process_task(db: AsyncSession, task: ImportTask):
                     subject_id=subject_id,
                     images=[pdf_doc.images[index] for index in page_numbers],
                     page_numbers=page_numbers,
+                    figures_by_page=figures_by_page,
                 )
                 extracted_questions.extend(batch_questions)
                 pdf_failed_batches.extend(batch_failures)

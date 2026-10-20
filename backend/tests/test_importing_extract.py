@@ -6,6 +6,7 @@ from app.models.tag import Tag
 from app.models.tag_category import TagCategory
 from app.schemas.ai import AIQuestion
 from app.services.importing.extract import AIExtractor, _assign_temp_ids
+from app.services.importing.ingest import FigureImage
 from app.services.importing.prompt import PromptBuilder
 
 
@@ -63,10 +64,11 @@ class _StubProvider:
         self.received_image_data = None
         self.received_images = None
 
-    async def extract_questions(self, content, image_data=None, images=None, config=None):
+    async def extract_questions(self, content, image_data=None, images=None, config=None, figs=None):
         self.received_content = content
         self.received_image_data = image_data
         self.received_images = images
+        self.received_figs = figs
         return self._questions
 
 
@@ -195,3 +197,157 @@ async def test_extract_passes_multiple_images_to_provider(monkeypatch, db_sessio
     assert stub_provider.received_image_data is None
     assert stub_provider.received_images == [b"page-1", b"page-2", b"page-3"]
     assert result[0]["content"] == "公式题"
+
+
+async def test_extract_passes_pdf_figures_and_restores_placeholders(monkeypatch, db_session):
+    """视觉路径把题图小图按序编号交给 provider,并把 @@FIGn@@ 还原成真实题图 markdown。"""
+    figures = [
+        FigureImage(page=2, data=b"fig-1", url="/static/media/t1/fig-2-1.png"),
+        FigureImage(page=2, data=b"fig-2", url="/static/media/t1/fig-2-2.png"),
+    ]
+    stub_provider = _StubProvider(
+        [AIQuestion(q_type="single_choice", content="函数图像见图 @@FIG2@@")]
+    )
+
+    async def _stub_resolve_active_provider(db, *, is_vision=False):
+        return "openai", {}
+
+    monkeypatch.setattr(extract_module, "resolve_active_provider", _stub_resolve_active_provider)
+    monkeypatch.setattr(extract_module, "get_ai_provider", lambda name: stub_provider)
+
+    extractor = AIExtractor(prompt_builder=_StubPromptBuilder(), enricher=_StubEnricher())
+    result = await extractor.extract(
+        "",
+        db_session,
+        images=[b"page-2"],
+        figures=figures,
+        mode="extract",
+        subject_id=None,
+    )
+
+    # 小图按随附顺序编号(占位符, 图片字节, 页码)。
+    assert stub_provider.received_figs == [
+        ("@@FIG1@@", b"fig-1", 2),
+        ("@@FIG2@@", b"fig-2", 2),
+    ]
+    assert stub_provider.received_images == [b"page-2"]
+    assert result[0]["content"] == "函数图像见图 ![图](/static/media/t1/fig-2-2.png)"
+
+
+async def test_extract_recovers_misnumbered_figure_and_drops_extra_placeholders(
+    monkeypatch, db_session
+):
+    """题图编号写错时按出现顺序补配;补配不上的一律清空,绝不让裸 @@FIGn@@ 落库。"""
+    figures = [FigureImage(page=3, data=b"fig-1", url="/static/media/t1/fig-3-1.png")]
+    stub_provider = _StubProvider(
+        [
+            AIQuestion(q_type="free_response", content="见图 @@FIG5@@"),
+            AIQuestion(
+                q_type="free_response",
+                content="另一处 @@FIG9@@",
+                options=["A. 无图"],
+                analysis="解析也提到 @@FIG9@@",
+            ),
+        ]
+    )
+
+    async def _stub_resolve_active_provider(db, *, is_vision=False):
+        return "openai", {}
+
+    monkeypatch.setattr(extract_module, "resolve_active_provider", _stub_resolve_active_provider)
+    monkeypatch.setattr(extract_module, "get_ai_provider", lambda name: stub_provider)
+
+    extractor = AIExtractor(prompt_builder=_StubPromptBuilder(), enricher=_StubEnricher())
+    result = await extractor.extract(
+        "",
+        db_session,
+        images=[b"page-3"],
+        figures=figures,
+        mode="extract",
+        subject_id=None,
+    )
+
+    assert result[0]["content"] == "见图 ![图](/static/media/t1/fig-3-1.png)"
+    assert result[1]["content"] == "另一处 "
+    assert result[1]["analysis"] == "解析也提到 "
+    assert "@@FIG" not in str(result)
+
+
+async def test_extract_text_path_strips_stray_figure_placeholders(monkeypatch, db_session):
+    """文本路径不存在 PDF 题图,残留的 @@FIGn@@ 兜底清空。"""
+    stub_provider = _StubProvider(
+        [AIQuestion(q_type="single_choice", content="题干 @@FIG1@@ 末尾")]
+    )
+
+    async def _stub_resolve_active_provider(db, *, is_vision=False):
+        return "gemini", {}
+
+    monkeypatch.setattr(extract_module, "resolve_active_provider", _stub_resolve_active_provider)
+    monkeypatch.setattr(extract_module, "get_ai_provider", lambda name: stub_provider)
+
+    extractor = AIExtractor(prompt_builder=_StubPromptBuilder(), enricher=_StubEnricher())
+    result = await extractor.extract("纯文本内容", db_session, mode="extract", subject_id=None)
+
+    assert result[0]["content"] == "题干  末尾"
+    assert "@@FIG" not in str(result)
+
+
+async def test_extract_vision_without_figures_has_no_figure_kwargs(monkeypatch, db_session):
+    """非 PDF 的视觉路径(单图导入)不传题图,行为不变。"""
+    stub_provider = _StubProvider([AIQuestion(q_type="single_choice", content="题干")])
+
+    async def _stub_resolve_active_provider(db, *, is_vision=False):
+        return "gemini", {}
+
+    monkeypatch.setattr(extract_module, "resolve_active_provider", _stub_resolve_active_provider)
+    monkeypatch.setattr(extract_module, "get_ai_provider", lambda name: stub_provider)
+
+    extractor = AIExtractor(prompt_builder=_StubPromptBuilder(), enricher=_StubEnricher())
+    result = await extractor.extract(
+        "", db_session, image_data=b"single-image", mode="extract", subject_id=None
+    )
+
+    assert stub_provider.received_figs is None
+    assert stub_provider.received_image_data == b"single-image"
+    assert result[0]["content"] == "题干"
+
+
+async def test_extract_strips_page_suffix_copied_from_figure_legend(monkeypatch, db_session):
+    """模型照抄 legend 时可能把页码后缀一起写进题干,还原后不得残留「（第N页）」。"""
+    figures = [FigureImage(page=2, data=b"fig-1", url="/static/media/t1/fig-2-1.png")]
+    stub_provider = _StubProvider(
+        [
+            AIQuestion(q_type="free_response", content="见图 @@FIG1@@（第2页）"),
+            AIQuestion(q_type="free_response", content="无空格的 @@FIG1@@（第 2 页）"),
+            AIQuestion(q_type="free_response", content="幻觉编号 @@FIG9@@（第3页）"),
+            AIQuestion(q_type="free_response", content="正常引用 @@FIG1@@"),
+        ]
+    )
+
+    async def _stub_resolve_active_provider(db, *, is_vision=False):
+        return "openai", {}
+
+    monkeypatch.setattr(extract_module, "resolve_active_provider", _stub_resolve_active_provider)
+    monkeypatch.setattr(extract_module, "get_ai_provider", lambda name: stub_provider)
+
+    extractor = AIExtractor(prompt_builder=_StubPromptBuilder(), enricher=_StubEnricher())
+    result = await extractor.extract(
+        "",
+        db_session,
+        images=[b"page-2"],
+        figures=figures,
+        mode="extract",
+        subject_id=None,
+    )
+
+    image = "![图](/static/media/t1/fig-2-1.png)"
+    # 页码后缀被折叠掉,占位符正常还原。
+    assert result[0]["content"] == f"见图 {image}"
+    assert result[1]["content"] == f"无空格的 {image}"
+    # 幻觉编号(无可补配资源)连页码后缀一起清空。
+    assert result[2]["content"] == "幻觉编号 "
+    # 无后缀的纯占位符还原不受影响。
+    assert result[3]["content"] == f"正常引用 {image}"
+    for item in result:
+        assert "页" not in item["content"]
+        assert "@@FIG" not in item["content"]
