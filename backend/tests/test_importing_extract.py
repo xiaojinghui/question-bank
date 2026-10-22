@@ -47,8 +47,75 @@ async def test_prompt_builder_injects_tag_context(db_session):
     assert "2024" in prompt
 
 
+async def test_prompt_builder_uses_vision_prompt_and_skips_tag_context(db_session):
+    """视觉路径改用精简视觉 prompt,且不注入 tag 上下文。"""
+    subject = Subject(name="数学", slug="math")
+    db_session.add(subject)
+    await db_session.commit()
+    await db_session.refresh(subject)
+
+    category = TagCategory(name="年份", subject_id=subject.id, sort_order=1)
+    db_session.add(category)
+    await db_session.commit()
+    await db_session.refresh(category)
+    db_session.add(Tag(name="2024", category_id=category.id, subject_id=subject.id))
+    await db_session.commit()
+
+    prompt = await PromptBuilder().build(
+        db_session, mode="extract", subject_id=subject.id, is_vision=True
+    )
+
+    # 走视觉默认 prompt:保留 @@FIGn@@ 题图规则与 JSON 结构,去掉 Markdown 措辞。
+    assert prompt.startswith("你是一个专业的数学题目提取助手。请分析下面提供的图片")
+    assert "@@FIG1@@" in prompt
+    assert "knowledge_points" in prompt
+    assert "Markdown" not in prompt
+    # 视觉 prompt 无 {tags} 占位 → 不注入 tag 上下文,避免白增长度。
+    assert "2024" not in prompt
+
+
+async def test_prompt_builder_solve_ignores_is_vision(db_session):
+    """solve 恒走解题 prompt,is_vision 不影响键选择。"""
+    prompt = await PromptBuilder().build(
+        db_session, mode="solve", subject_id=None, is_vision=True
+    )
+
+    assert "解题思路" in prompt
+    assert "请分析下面提供的图片" not in prompt
+
+
+async def test_extract_passes_is_vision_flag_to_prompt_builder(monkeypatch, db_session):
+    """视觉抽取传 is_vision=True,文本抽取传 False(分流在 PromptBuilder 层)。"""
+    stub_provider = _StubProvider([AIQuestion(q_type="single_choice", content="题干")])
+
+    async def _stub_resolve_active_provider(db, *, is_vision=False):
+        return "openai", {}
+
+    monkeypatch.setattr(extract_module, "resolve_active_provider", _stub_resolve_active_provider)
+    monkeypatch.setattr(extract_module, "get_ai_provider", lambda name: stub_provider)
+
+    builder = _RecordingPromptBuilder()
+    extractor = AIExtractor(prompt_builder=builder, enricher=_StubEnricher())
+
+    await extractor.extract("", db_session, images=[b"page-1"], mode="extract", subject_id=None)
+    await extractor.extract("纯文本", db_session, mode="extract", subject_id=None)
+
+    assert builder.is_vision_calls == [True, False]
+
+
 class _StubPromptBuilder:
-    async def build(self, db, *, mode, subject_id):
+    async def build(self, db, *, mode, subject_id, is_vision=False):
+        return "STUB_PROMPT"
+
+
+class _RecordingPromptBuilder:
+    """记录 build 收到的 is_vision,用于验证调用点的视觉/文本分流。"""
+
+    def __init__(self):
+        self.is_vision_calls: list[bool] = []
+
+    async def build(self, db, *, mode, subject_id, is_vision=False):
+        self.is_vision_calls.append(is_vision)
         return "STUB_PROMPT"
 
 

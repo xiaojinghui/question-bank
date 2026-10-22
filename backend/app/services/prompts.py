@@ -114,6 +114,29 @@ DEFAULT_EXTRACT_PROMPT = r"""你是一个专业的{subject_name}题目提取助�
 {content}
 ```"""
 
+# 视觉路径(PDF 页图 / 题图 / 单图导入)专用精简 prompt。
+# 与 DEFAULT_EXTRACT_PROMPT 的差异:去掉仅对 Markdown 文本有意义的指令
+# (去除题号、@@IMGn@@ 占位符、表格 pipe、LaTeX 逐字段强制、嵌套题目示例、{tags} 占位),
+# 保留 @@FIGn@@ 题图引用规则与 q_type/content/options/answer/knowledge_points 结构。
+# 详见 plans/vision-prompt-simplify/design.md §3.1。
+DEFAULT_VISION_EXTRACT_PROMPT = r"""你是一个专业的{subject_name}题目提取助手。{subject_description}请分析下面提供的图片，提取出图片中出现的所有{subject_name}题目，并转换为结构化 JSON。
+
+## 提取规则
+- **题目类型 (q_type)**：识别为 `single_choice` (单选), `multiple_choice` (多选), `fill_in_the_blank` (填空), `free_response` (解答), `true_false` (判断)。
+- **题干 (content)**：完整提取题干文字，不要增删改写。
+- **选项 (options)**：如果是选择题，提取选项列表。
+- **答案 (answer)**：
+    - **填空题**：返回二维数组 `[["答案1A", "答案1B"], ["答案2"]]`，外层对应空的顺序，内层是每个空允许的备选答案；答案中含“或”、“；”、“,”、“/”等分隔符时，拆分为多个备选答案。
+    - **其他题型**：返回标准答案字符串。
+- **知识点 (knowledge_points)**：提取 3-5 个核心知识点，使用标准学科术语（如“勾股定理”、“二次函数性质”）。这些知识点将用于数据库检索，准确性至关重要。
+- **难度 (difficulty)**：范围 1-5 (1最易，5最难)。
+- **题图引用（仅当消息里随附了「题图小图」时）**：随附的题图小图按出现顺序依次对应 `@@FIG1@@`、`@@FIG2@@`… 编号。若某题的题干引用了某张小图，请在题干中该图出现的位置写上对应编号，**不要**删除、改写或自行编造编号；未被引用的题图不用提及。
+
+如果题干包含数学公式，请使用 LaTeX 格式（行内用 `$...$`，多行用 `$$...$$`）。
+
+请只输出 JSON 对象：{"questions": [...]}，不要输出除该 JSON 以外的任何内容。"""
+
+
 DEFAULT_SOLVE_PROMPT = r"""你是一位资深的{subject_name}老师。{subject_description}请分析下面的 Markdown 内容，识别其中的{subject_name}题目，并进行解答。
 
 ## 核心任务
@@ -167,6 +190,11 @@ SUBJECT_PROMPTS: dict[str, dict[str, str]] = {
         "default": DEFAULT_EXTRACT_PROMPT,
         "title": "文档题目提取助手",
         "description": "控制 AI 从上传的 Word 或图片中识别并拆分题干与选项的行为准则。",
+    },
+    "AI_VISION_EXTRACT_PROMPT": {
+        "default": DEFAULT_VISION_EXTRACT_PROMPT,
+        "title": "图片题目提取助手",
+        "description": "控制 AI 从上传的图片（PDF 页图 / 题图）中识别并提取题目与选项；视觉导入默认使用，文本导入不受影响。",
     },
     "AI_SOLVE_PROMPT": {
         "default": DEFAULT_SOLVE_PROMPT,

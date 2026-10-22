@@ -21,9 +21,27 @@ logger = logging.getLogger(__name__)
 
 
 class PromptBuilder:
-    async def build(self, db: AsyncSession, *, mode: str, subject_id: int | None) -> str:
-        """产出最终 extract/solve prompt 字符串(学科渲染 + tag 上下文注入)。"""
-        prompt_key = "AI_SOLVE_PROMPT" if mode == "solve" else "AI_EXTRACT_PROMPT"
+    async def build(
+        self,
+        db: AsyncSession,
+        *,
+        mode: str,
+        subject_id: int | None,
+        is_vision: bool = False,
+    ) -> str:
+        """产出最终 extract/solve prompt 字符串(学科渲染 + tag 上下文注入)。
+
+        `is_vision=True` 只影响 extract 模式:改用视觉专用 prompt(`AI_VISION_EXTRACT_PROMPT`),
+        并跳过 tag 上下文注入(视觉 prompt 不含 `{tags}` 占位,注入只会白增长度)。
+        solve 恒走 `AI_SOLVE_PROMPT`,文本 extract 恒走 `AI_EXTRACT_PROMPT`,行为均不变。
+        """
+        use_vision = is_vision and mode != "solve"
+        if mode == "solve":
+            prompt_key = "AI_SOLVE_PROMPT"
+        elif use_vision:
+            prompt_key = "AI_VISION_EXTRACT_PROMPT"
+        else:
+            prompt_key = "AI_EXTRACT_PROMPT"
 
         subject = None
         override = None
@@ -34,6 +52,9 @@ class PromptBuilder:
 
         template = override if override is not None else get_default_prompt(prompt_key)
         prompt = render_subject_prompt(template, subject)
+
+        if use_vision:
+            return prompt
 
         try:
             tag_context = await self._build_tag_context(db)

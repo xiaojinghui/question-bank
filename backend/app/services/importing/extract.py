@@ -83,7 +83,7 @@ class AIExtractor:
             return []
 
         config["AI_EXTRACT_PROMPT"] = await self.prompt_builder.build(
-            db, mode=mode, subject_id=subject_id
+            db, mode=mode, subject_id=subject_id, is_vision=has_images
         )
 
         provider = get_ai_provider(provider_name)
