@@ -1,11 +1,12 @@
 import asyncio
 import logging
 import json
+import re
 import sys
 import time
 from pathlib import Path
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Awaitable, Callable, Optional
 from sqlalchemy import select, update, func, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -22,6 +23,7 @@ from app.services.embedding import reload_embedding_function
 from app.services.importing.contracts import ImportDefaults
 from app.services.importing.ingest import FigureImage
 from app.services.importing.normalize import question_importer
+from app.services.importing import text_layer
 
 logging.basicConfig(
     level=logging.INFO,
@@ -31,6 +33,11 @@ logger = logging.getLogger(__name__)
 
 
 PDF_BATCH_SIZE = 3
+# 兜底(公式密集/含图题)页的视觉批大小:每批 1 页。
+# 依据 design.md §7 P2「或按兜底页动态调整」+ 真实样本回归:「专题07 函数.pdf」兜底页 ≈ 全部
+# 14 页,若仍 3 页/批送视觉模型,会重现「多页密集排版每批只抓 1-2 题」的漏抽(本方案要修的问题)。
+# 无文本层(扫描件)/ solve 模式仍用 PDF_BATCH_SIZE,行为与改造前一致。
+PDF_FALLBACK_BATCH_SIZE = 1
 
 
 def _pdf_page_batches(page_count: int) -> list[list[int]]:
@@ -38,6 +45,40 @@ def _pdf_page_batches(page_count: int) -> list[list[int]]:
         list(range(start, min(start + PDF_BATCH_SIZE, page_count)))
         for start in range(0, page_count, PDF_BATCH_SIZE)
     ]
+
+
+def _pdf_page_batches_for_pages(
+    page_indices: list[int], *, batch_size: int = PDF_FALLBACK_BATCH_SIZE
+) -> list[list[int]]:
+    """把给定的页索引(0 起)按批切分,供视觉兜底按批送图。
+
+    兜底页在文档里可能不连续(只有公式密集题/含图题所在的页才下沉视觉模型),故按
+    给定顺序切批,而不是按页码区间枚举全部页。批大小默认 :data:`PDF_FALLBACK_BATCH_SIZE`。
+    """
+
+    return [
+        list(page_indices[start:start + batch_size])
+        for start in range(0, len(page_indices), batch_size)
+    ]
+
+
+# 去重键:剥掉题号、空白与 LaTeX/Markdown 标记后比对,用于丢弃视觉模型在兜底页上重抽的
+# 纯文字题(同页既走了本地直抽、又因页内其它公式题走了视觉兜底)。过短题干不参与,避免误删。
+STEM_KEY_MIN_LENGTH = 8
+_LEADING_NUMBER_RE = re.compile(r"^\s*[（(]?\s*(\d{1,2})\s*[)）.．、]")
+_STEM_STRIP_RE = re.compile(r'[\s\\$*`_{}\[\]()（）【】“”‘’"、]+')
+
+
+def _stem_key(content: Optional[str]) -> str:
+    text = _LEADING_NUMBER_RE.sub("", (content or "").strip(), count=1)
+    return _STEM_STRIP_RE.sub("", text)
+
+
+def _leading_number(content: Optional[str]) -> int:
+    """题干里保留的题号;模型未保留时返回 0。"""
+
+    match = _LEADING_NUMBER_RE.match((content or "").strip())
+    return int(match.group(1)) if match else 0
 
 
 async def _extract_pdf_batch(
@@ -100,6 +141,160 @@ async def _extract_pdf_batch(
             figures_by_page=figures_by_page,
         )
         return left_questions + right_questions, left_failures + right_failures
+
+
+async def _extract_pdf_questions(
+    *,
+    file_path: Path,
+    db: AsyncSession,
+    task_id: str,
+    filename: str,
+    mode: str,
+    subject_id: Optional[int],
+    on_progress: Optional[Callable[[int, int, int, list[dict]], Awaitable[None]]] = None,
+) -> dict:
+    """PDF 导入编排:本地文本层直抽(主路径) + 仅对兜底页跑视觉模型。
+
+    纯文字题本地直抽直接进结果(不走 AI,解决视觉模型漏抽);公式密集题/含图题所在页
+    交回现有「整页渲染图 + 视觉模型」通道兜底校正公式与题图引用。无文本层(扫描件)或
+    solve 模式仍整篇走视觉通道,与改造前行为一致。
+    """
+    pdf_doc = await doc_processor.ingest_pdf(file_path, task_id=task_id)
+    if not pdf_doc.images:
+        raise ValueError("PDF does not contain any pages")
+
+    # 题图按 0 起页索引分组,供每批随页图一起送模型。
+    figures_by_page: dict[int, list[FigureImage]] = {}
+    for figure in pdf_doc.figures:
+        figures_by_page.setdefault(figure.page - 1, []).append(figure)
+
+    local_entries: list[tuple[tuple[int, int, int, int], dict]] = []
+    fallback_page_numbers: set[int] = set()
+    # 无文本层(扫描件)/ solve 模式 = 整篇视觉通道(legacy):批大小保持 PDF_BATCH_SIZE,
+    # 与改造前一致;文本层兜底路径每批 1 页(见 PDF_FALLBACK_BATCH_SIZE)。
+    legacy_vision = mode == "solve"
+
+    if mode == "solve":
+        # solve 模式需要模型作答,本地直抽只给题干,故整篇仍走视觉通道。
+        fallback_page_numbers = set(range(len(pdf_doc.images)))
+    else:
+        page_texts = await asyncio.to_thread(text_layer.extract_text_layer, file_path)
+        blocks = text_layer.split_questions(page_texts)
+        figure_regions = text_layer.figure_regions_by_page(page_texts)
+        if not blocks:
+            # 无文本层(扫描件)或无题号锚点:整篇交回视觉通道,不回退改造前能力。
+            fallback_page_numbers = set(range(len(pdf_doc.images)))
+            legacy_vision = True
+        else:
+            blocks_by_page: dict[int, list] = {}
+            for block in blocks:
+                for page_number in block.pages:
+                    blocks_by_page.setdefault(page_number, []).append(block)
+            for page_text in page_texts:
+                if page_text.page - 1 >= len(pdf_doc.images):
+                    continue
+                # 页内无文本(扫描页)或存在兜底题 → 该页整体下沉视觉模型。
+                has_text = any(line.text.strip() for line in page_text.lines)
+                page_blocks = blocks_by_page.get(page_text.page, [])
+                needs_vision = (not has_text) or any(
+                    text_layer.classify(
+                        block,
+                        has_figure=text_layer.block_has_figure(block, figure_regions),
+                    )
+                    == text_layer.AI_FALLBACK
+                    for block in page_blocks
+                )
+                if needs_vision:
+                    fallback_page_numbers.add(page_text.page - 1)
+            for block in blocks:
+                # 本地题不因同页有兜底题而放弃:视觉模型对纯文字题同样会漏抽,
+                # 本地直抽才是权威版本,重抽件在下方按题干去重。
+                if text_layer.classify(
+                    block,
+                    has_figure=text_layer.block_has_figure(block, figure_regions),
+                ) != text_layer.LOCAL:
+                    continue
+                question = text_layer.render_local_question(block)
+                if not question:
+                    continue
+                local_entries.append(
+                    (
+                        (
+                            block.pages[0] if block.pages else 1,
+                            0,
+                            block.number or 0,
+                            len(local_entries),
+                        ),
+                        question,
+                    )
+                )
+
+    local_questions = [question for _, question in local_entries]
+    seen_stems = {
+        stem
+        for stem in (_stem_key(question.get("content")) for question in local_questions)
+        if len(stem) >= STEM_KEY_MIN_LENGTH
+    }
+    accepted_fallback: list[tuple[tuple[int, int, int, int], dict]] = []
+    failed_batches: list[dict] = []
+
+    batches = _pdf_page_batches_for_pages(
+        sorted(fallback_page_numbers),
+        batch_size=PDF_BATCH_SIZE if legacy_vision else PDF_FALLBACK_BATCH_SIZE,
+    )
+    if on_progress is not None:
+        await on_progress(0, len(batches), len(local_questions), failed_batches)
+
+    for batch_number, page_numbers in enumerate(batches, start=1):
+        batch_questions, batch_failures = await _extract_pdf_batch(
+            file_path=file_path,
+            db=db,
+            task_id=task_id,
+            filename=filename,
+            mode=mode,
+            subject_id=subject_id,
+            images=[pdf_doc.images[index] for index in page_numbers],
+            page_numbers=page_numbers,
+            figures_by_page=figures_by_page,
+        )
+        failed_batches.extend(batch_failures)
+        first_page = page_numbers[0] + 1 if page_numbers else 1
+        for offset, question in enumerate(batch_questions):
+            stem = _stem_key(question.get("content"))
+            if len(stem) >= STEM_KEY_MIN_LENGTH and stem in seen_stems:
+                logger.info(
+                    "PDF import: drop vision fallback duplicate of local question (page %d)",
+                    first_page,
+                )
+                continue
+            if stem:
+                seen_stems.add(stem)
+            number = _leading_number(question.get("content"))
+            accepted_fallback.append(
+                (
+                    # 排序键 = (页码, 是否有题号, 题号, 批内序号):模型未保留题号的兜底题
+                    # 排在同页有题号的题之后,保证落库顺序按「页序 + 题号」稳定。
+                    (first_page, 0 if number else 1, number, offset),
+                    question,
+                )
+            )
+        if on_progress is not None:
+            await on_progress(
+                batch_number,
+                len(batches),
+                len(local_questions) + len(accepted_fallback),
+                failed_batches,
+            )
+
+    merged = sorted(local_entries + accepted_fallback, key=lambda entry: entry[0])
+    return {
+        "task_id": task_id,
+        "image_urls": pdf_doc.image_urls,
+        "questions": [question for _, question in merged],
+        "batch_count": len(batches),
+        "failed_batches": failed_batches,
+        "local_count": len(local_questions),
+    }
 
 
 async def _write_pdf_progress(
@@ -168,57 +363,34 @@ async def process_task(db: AsyncSession, task: ImportTask):
         elif task.file_type == 'pdf':
             import uuid
             proc_task_id = str(uuid.uuid4())
-            pdf_doc = await doc_processor.ingest_pdf(
-                file_path, task_id=proc_task_id
-            )
-            if not pdf_doc.images:
-                raise ValueError("PDF does not contain any pages")
 
-            batches = _pdf_page_batches(len(pdf_doc.images))
-            pdf_batch_count = len(batches)
-            # 题图按 0 起页索引分组,供每批随页图一起送模型。
-            figures_by_page: dict[int, list[FigureImage]] = {}
-            for figure in pdf_doc.figures:
-                figures_by_page.setdefault(figure.page - 1, []).append(figure)
-            extracted_questions = []
-            await _write_pdf_progress(
-                db,
-                task,
-                batch=0,
-                total_batches=pdf_batch_count,
-                questions_so_far=0,
-                failed_batches=pdf_failed_batches,
-            )
-
-            for batch_number, page_numbers in enumerate(batches, start=1):
-                batch_questions, batch_failures = await _extract_pdf_batch(
-                    file_path=file_path,
-                    db=db,
-                    task_id=proc_task_id,
-                    filename=task.original_filename,
-                    mode=task.mode or "extract",
-                    subject_id=subject_id,
-                    images=[pdf_doc.images[index] for index in page_numbers],
-                    page_numbers=page_numbers,
-                    figures_by_page=figures_by_page,
-                )
-                extracted_questions.extend(batch_questions)
-                pdf_failed_batches.extend(batch_failures)
+            async def _progress(
+                batch: int,
+                total_batches: int,
+                questions_so_far: int,
+                failed_batches: list[dict],
+            ) -> None:
                 await _write_pdf_progress(
                     db,
                     task,
-                    batch=batch_number,
-                    total_batches=pdf_batch_count,
-                    questions_so_far=len(extracted_questions),
-                    failed_batches=pdf_failed_batches,
+                    batch=batch,
+                    total_batches=total_batches,
+                    questions_so_far=questions_so_far,
+                    failed_batches=failed_batches,
                 )
 
-            result = {
-                "task_id": proc_task_id,
-                "image_urls": pdf_doc.image_urls,
-                "questions": extracted_questions,
-            }
-            
+            result = await _extract_pdf_questions(
+                file_path=file_path,
+                db=db,
+                task_id=proc_task_id,
+                filename=task.original_filename,
+                mode=task.mode or "extract",
+                subject_id=subject_id,
+                on_progress=_progress,
+            )
+            pdf_batch_count = result.get("batch_count") or 0
+            pdf_failed_batches = result.get("failed_batches") or []
+
         if result:
             # Save questions via the shared importer (same path as /questions/batch-legacy).
             questions_data = result.get("questions", [])
@@ -248,6 +420,7 @@ async def process_task(db: AsyncSession, task: ImportTask):
                         "total_batches": pdf_batch_count,
                         "questions_so_far": len(questions_data),
                         "failed_batches": pdf_failed_batches,
+                        "local_count": result.get("local_count", 0),
                     }
                 )
             task.result_summary = json.dumps(result_summary, ensure_ascii=False)
