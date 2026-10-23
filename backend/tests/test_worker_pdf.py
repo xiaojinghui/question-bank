@@ -10,6 +10,8 @@ from app.services.importing import text_layer as text_layer_module
 from app.services.importing.ingest import CanonicalDoc, FigureImage
 from app.worker import (
     PDF_BATCH_SIZE,
+    PDF_FALLBACK_BATCH_SIZE,
+    PDF_PER_QUESTION_VISION,
     _extract_pdf_batch,
     _extract_pdf_questions,
     _pdf_page_batches,
@@ -210,6 +212,7 @@ async def _run(
     batch_returns=(),
     mode="extract",
     on_progress=None,
+    process_pdf=None,
 ):
     monkeypatch.setattr(
         text_layer_module, "extract_text_layer", lambda file_path, **kw: list(pages)
@@ -220,7 +223,7 @@ async def _run(
         "doc_processor",
         SimpleNamespace(
             ingest_pdf=_stub_ingest(images, figures),
-            process_pdf=_record_process_pdf(record, batch_returns),
+            process_pdf=process_pdf or _record_process_pdf(record, batch_returns),
         ),
     )
     result = await _extract_pdf_questions(
@@ -483,3 +486,337 @@ async def test_pdf_extract_end_to_end_with_real_text_layer(monkeypatch, tmp_path
     assert record == []
     assert result["local_count"] == 2
     assert [q["content"] for q in result["questions"]] == ["纯文字题一", "纯文字题二"]
+
+
+# --- 逐题精抽(主路径):1 题 1 张题图、1 次视觉调用 --------------------------
+
+
+def _record_sent_images(record, batch_returns=()):
+    """记录每次视觉调用实际送出的图片字节与题图 URL。"""
+
+    async def _process_pdf(
+        file_path, db, *, task_id, mode, subject_id, images, filename, figures=None
+    ):
+        index = len(record)
+        record.append(
+            {
+                "images": list(images),
+                "figures": [figure.url for figure in (figures or [])],
+                "mode": mode,
+            }
+        )
+        questions = batch_returns[index] if index < len(batch_returns) else []
+        return {"task_id": task_id, "questions": list(questions)}
+
+    return _process_pdf
+
+
+def _stub_question_crop(monkeypatch):
+    """把单题裁剪 stub 成 `crop-p<页码>-n<题号>`,并记录传入的留白边界。"""
+
+    rendered = []
+
+    def _render(file_path, block, **kwargs):
+        rendered.append((block.pages[0], block.number, kwargs.get("bounds")))
+        return f"crop-p{block.pages[0]}-n{block.number}".encode()
+
+    monkeypatch.setattr(text_layer_module, "render_question_image", _render)
+    return rendered
+
+
+def test_pdf_per_question_vision_is_enabled_by_default():
+    assert PDF_PER_QUESTION_VISION is True
+    assert PDF_FALLBACK_BATCH_SIZE == 1
+
+
+async def test_pdf_extract_per_question_sends_one_crop_per_question(monkeypatch, tmp_path):
+    pages = [
+        _page_text(1, "1. 已知 \ue000 成立", "2. 已知 \ue001 成立"),
+        _page_text(2, "1. 已知 \ue002 成立"),
+    ]
+    rendered = _stub_question_crop(monkeypatch)
+    calls = []
+    batch_returns = [
+        [{"content": f"{number}. 视觉题{number}", "q_type": "free_response"}]
+        for number in (1, 2, 3)
+    ]
+
+    _, result = await _run(
+        monkeypatch,
+        tmp_path,
+        pages=pages,
+        images=[b"page-1", b"page-2"],
+        batch_returns=batch_returns,
+        process_pdf=_record_sent_images(calls, batch_returns),
+    )
+
+    # 3 道含公式题 → 3 次视觉调用,每次只送 1 张裁剪后的单题图(不再是整页/3 页批)。
+    assert [(page, number) for page, number, _ in rendered] == [(1, 1), (1, 2), (2, 1)]
+    assert [call["images"] for call in calls] == [
+        [b"crop-p1-n1"],
+        [b"crop-p1-n2"],
+        [b"crop-p2-n1"],
+    ]
+    assert result["batch_count"] == 3
+    assert result["local_count"] == 0
+    assert [question["content"] for question in result["questions"]] == [
+        "1. 视觉题1",
+        "2. 视觉题2",
+        "3. 视觉题3",
+    ]
+
+
+async def test_pdf_extract_per_question_calls_once_per_question_at_sample_scale(
+    monkeypatch, tmp_path
+):
+    """样本规模(60 题全含公式):逐题精抽 = 60 次调用,每次 1 张题图。"""
+
+    per_page = 15
+    pages = [
+        _page_text(page, *[f"{n}. 已知 \ue000 成立" for n in range(1, per_page + 1)])
+        for page in range(1, 5)
+    ]
+    _stub_question_crop(monkeypatch)
+    calls = []
+    batch_returns = [
+        [{"content": f"{index}. 视觉题{index}", "q_type": "free_response"}]
+        for index in range(1, per_page * 4 + 1)
+    ]
+
+    _, result = await _run(
+        monkeypatch,
+        tmp_path,
+        pages=pages,
+        images=[b"page-1", b"page-2", b"page-3", b"page-4"],
+        batch_returns=batch_returns,
+        process_pdf=_record_sent_images(calls, batch_returns),
+    )
+
+    assert len(calls) == 60
+    assert all(len(call["images"]) == 1 for call in calls)
+    assert result["batch_count"] == 60
+    assert len(result["questions"]) == 60
+
+
+async def test_pdf_extract_per_question_cross_page_question_degrades_to_page_images(
+    monkeypatch, tmp_path
+):
+    """跨页题无法用单个矩形裁剪 → 退化为整页送图(题块涉及的页都送)。"""
+
+    pages = [_page_text(1, "1. 已知 \ue000 跨页题"), _page_text(2, "续行 \ue001")]
+    calls = []
+
+    _, result = await _run(
+        monkeypatch,
+        tmp_path,
+        pages=pages,
+        images=[b"page-1", b"page-2"],
+        batch_returns=[[{"content": "1. 跨页题", "q_type": "free_response"}]],
+        process_pdf=_record_sent_images(
+            calls, [[{"content": "1. 跨页题", "q_type": "free_response"}]]
+        ),
+    )
+
+    # 真实 render_question_image 对跨页题块返回 b"",调用方退化整页送图。
+    assert [call["images"] for call in calls] == [[b"page-1", b"page-2"]]
+    assert result["batch_count"] == 1
+    assert len(result["questions"]) == 1
+
+
+async def test_pdf_extract_per_question_crop_failure_falls_back_to_page_image(
+    monkeypatch, tmp_path
+):
+    """裁剪抛异常(如文件不可读)不该让整题漏抽:退化为该页整页送图。"""
+
+    pages = [_page_text(1, "1. 已知 \ue000 成立")]
+
+    def _render(file_path, block, **kwargs):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(text_layer_module, "render_question_image", _render)
+    calls = []
+
+    _, result = await _run(
+        monkeypatch,
+        tmp_path,
+        pages=pages,
+        images=[b"page-1"],
+        process_pdf=_record_sent_images(
+            calls, [[{"content": "1. 已知 $f(x)$ 成立", "q_type": "free_response"}]]
+        ),
+    )
+
+    assert [call["images"] for call in calls] == [[b"page-1"]]
+    assert len(result["questions"]) == 1
+
+
+async def test_pdf_extract_per_question_attaches_overlapping_figure(monkeypatch, tmp_path):
+    """含题图的题:题图随该题的单题图一起送,`@@FIGn@@` 引用可还原。"""
+
+    page = _page_text(1, "1. 已知 \ue000 的图象如图所示")
+    page.figures = [(0.0, 0.0, 200.0, 12.0)]  # 覆盖该行 bbox → 该题含图
+    figure = FigureImage(
+        page=1, data=b"fig", url="/static/media/pdf-orchestration/fig-1-1.png"
+    )
+    _stub_question_crop(monkeypatch)
+    calls = []
+
+    _, result = await _run(
+        monkeypatch,
+        tmp_path,
+        pages=[page],
+        images=[b"page-1"],
+        figures=[figure],
+        process_pdf=_record_sent_images(
+            calls, [[{"content": "如图,题图见 $$FIG1$$", "q_type": "free_response"}]]
+        ),
+    )
+
+    assert calls == [
+        {
+            "images": [b"crop-p1-n1"],
+            "figures": ["/static/media/pdf-orchestration/fig-1-1.png"],
+            "mode": "extract",
+        }
+    ]
+    assert result["batch_count"] == 1
+    assert len(result["questions"]) == 1
+
+
+async def test_pdf_extract_per_question_keeps_local_question_when_only_some_formulas(
+    monkeypatch, tmp_path
+):
+    """混合文档:纯文字题本地直抽(0 次视觉),含公式题逐题送图;顺序按页序 + 题号。"""
+
+    pages = [
+        _page_text(1, "1. 若函数 f(x)=x+a 是奇函数", "2. 已知 \ue000\ue001 成立"),
+        _page_text(2, "1. 纯文字题二"),
+    ]
+    _stub_question_crop(monkeypatch)
+    calls = []
+
+    _, result = await _run(
+        monkeypatch,
+        tmp_path,
+        pages=pages,
+        images=[b"page-1", b"page-2"],
+        process_pdf=_record_sent_images(
+            calls, [[{"content": "2. 已知 $f(x)=3$ 成立", "q_type": "free_response"}]]
+        ),
+    )
+
+    assert len(calls) == 1  # 只有第 2 题含公式 → 只 1 次调用
+    assert calls[0]["images"] == [b"crop-p1-n2"]
+    assert result["batch_count"] == 1
+    assert result["local_count"] == 2
+    assert [question["content"] for question in result["questions"]] == [
+        "若函数 f(x)=x+a 是奇函数",
+        "2. 已知 $f(x)=3$ 成立",
+        "纯文字题二",
+    ]
+
+
+async def test_pdf_extract_blank_page_alongside_questions_goes_to_whole_page_vision(
+    monkeypatch, tmp_path
+):
+    """混合文档里的扫描页(无文本层):整页下沉视觉,不因其它页有文本层而被漏掉。"""
+
+    pages = [_page_text(1, "1. 已知 \ue000 成立"), _page_text(2)]
+    _stub_question_crop(monkeypatch)
+    calls = []
+    batch_returns = [
+        [{"content": "1. 视觉题", "q_type": "free_response"}],
+        [{"content": "扫描页题", "q_type": "free_response"}],
+    ]
+
+    _, result = await _run(
+        monkeypatch,
+        tmp_path,
+        pages=pages,
+        images=[b"page-1", b"page-2"],
+        process_pdf=_record_sent_images(calls, batch_returns),
+    )
+
+    assert [call["images"] for call in calls] == [[b"crop-p1-n1"], [b"page-2"]]
+    assert result["batch_count"] == 2
+    assert result["local_count"] == 0
+    assert len(result["questions"]) == 2
+
+
+async def test_pdf_extract_disabled_per_question_vision_batches_by_page(
+    monkeypatch, tmp_path
+):
+    """`PDF_PER_QUESTION_VISION=False` → 降级回整页按页批(每批 1 页),与改造前行为一致。"""
+
+    monkeypatch.setattr(worker_module, "PDF_PER_QUESTION_VISION", False)
+    pages = [
+        _page_text(1, "1. 已知 \ue000 成立"),
+        _page_text(2, "1. 已知 \ue001 成立"),
+    ]
+    _stub_question_crop(monkeypatch)
+    calls = []
+
+    _, result = await _run(
+        monkeypatch,
+        tmp_path,
+        pages=pages,
+        images=[b"page-1", b"page-2"],
+        process_pdf=_record_sent_images(calls),
+    )
+
+    # 降级:按页切批(每批 1 页),送整页图而不是单题裁剪图。
+    assert [call["images"] for call in calls] == [[b"page-1"], [b"page-2"]]
+    assert result["batch_count"] == 2
+
+
+async def test_pdf_extract_per_question_passes_neighbour_bounds_to_crop(monkeypatch, tmp_path):
+    """同页多题:相邻题的行边界随裁剪一起传入,留白不得越界到邻题首行。"""
+
+    pages = [_page_text(1, "1. 已知 \ue000 成立", "2. 已知 \ue001 成立")]
+    rendered = _stub_question_crop(monkeypatch)
+
+    await _run(
+        monkeypatch,
+        tmp_path,
+        pages=pages,
+        images=[b"page-1"],
+        process_pdf=_record_sent_images(
+            [], [[{"content": "1. 视觉题1"}, {"content": "2. 视觉题2"}]]
+        ),
+    )
+
+    # _page_text 的行高 12、行距 20 → 第 1 题下边界收到第 2 题上沿,反之亦然。
+    assert [bound for _, _, bound in rendered] == [(0.0, 20.0), (12.0, 32.0)]
+
+
+async def test_pdf_extract_cross_page_block_matches_figures_per_page(monkeypatch, tmp_path):
+    """跨页题块的题图重叠按页取该页行 bbox,不用跨页并集(否则会误配整页题图)。"""
+
+    page1 = _page_text(1, "1. 已知 \ue000 跨页题")
+    page1.figures = [(0.0, 0.0, 200.0, 12.0)]  # 覆盖本页本题行
+    page2 = text_layer_module.PageText(
+        page=2,
+        lines=[_line(2, "续行 \ue001", top=200.0)],
+        figures=[(0.0, 0.0, 200.0, 12.0)],  # 只与本页页眉重叠,离本题行很远
+    )
+    figures = [
+        FigureImage(page=1, data=b"f1", url="/static/media/t/fig-1-1.png"),
+        FigureImage(page=2, data=b"f2", url="/static/media/t/fig-2-1.png"),
+    ]
+    calls = []
+
+    _, result = await _run(
+        monkeypatch,
+        tmp_path,
+        pages=[page1, page2],
+        images=[b"page-1", b"page-2"],
+        figures=figures,
+        process_pdf=_record_sent_images(
+            calls, [[{"content": "1. 跨页题", "q_type": "free_response"}]]
+        ),
+    )
+
+    assert [call["images"] for call in calls] == [[b"page-1", b"page-2"]]
+    # 跨页并集 (0,0,200,212) 会把第 2 页页眉题图也算进来;按页取并集则只带第 1 页题图。
+    assert calls[0]["figures"] == ["/static/media/t/fig-1-1.png"]
+    assert len(result["questions"]) == 1

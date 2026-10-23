@@ -21,11 +21,16 @@ from typing import Any, Iterable, Iterator, Mapping, Optional, Sequence
 logger = logging.getLogger(__name__)
 
 # --- 分流阈值 ---------------------------------------------------------------
-# 公式密度 = max(私用区 span 占比, 乱码字符占比);密度 > 阈值 或 含题图 → AI 兜底。
-# 阈值为常量,可用环境变量 ``PDF_FORMULA_DENSITY_THRESHOLD`` 覆盖(集成测试按真实 PDF
-# 标定)。实测样本:纯文字题密度 0;含 OMath 乱码的题密度 ≥ 0.5。
-PDF_FORMULA_DENSITY_THRESHOLD = 0.15
+# 公式密度 = max(私用区 span 占比, 乱码字符占比);密度 > 阈值 或 含题图 → 送视觉(逐题精抽)。
+# 阈值默认 0.0:只有**完全无乱码**的题才走本地直抽,哪怕一个 OMath 私用码位也会让题干错乱
+# (实测「专题07 函数.pdf」60 题全部含 OMath,原 τ=0.15 判出的「本地题」全部带乱码)。
+# 常量可用环境变量 ``PDF_FORMULA_DENSITY_THRESHOLD`` 覆盖,便于其它学科放宽。
+PDF_FORMULA_DENSITY_THRESHOLD = 0.0
 _FORMULA_DENSITY_ENV = "PDF_FORMULA_DENSITY_THRESHOLD"
+
+# 题块 → 单题 PNG 的裁剪参数:留白与题图裁剪(_crop_figure)一致,避免截断上下标/根号。
+_QUESTION_CROP_PAD = 8.0
+_QUESTION_CROP_SCALE = 2.0
 
 LOCAL = "local"
 AI_FALLBACK = "ai_fallback"
@@ -123,6 +128,12 @@ class QuestionBlock:
         return sorted({line.page for line in self.lines})
 
     @property
+    def bbox(self) -> RectTuple:
+        """本题全部文本行的 bbox 并集(单题裁剪 / 题图重叠判据都用它)。"""
+
+        return union_bbox(line.bbox for line in self.lines)
+
+    @property
     def spans(self) -> Iterator[TextSpan]:
         for line in self.lines:
             yield from line.spans
@@ -174,7 +185,9 @@ def _needs_word_space(left: str, right: str) -> bool:
     )
 
 
-def _union_bbox(bboxes: Iterable[RectTuple]) -> RectTuple:
+def union_bbox(bboxes: Iterable[RectTuple]) -> RectTuple:
+    """若干 bbox 的并集;空集合返回全零矩形。"""
+
     xs0: list[float] = []
     ys0: list[float] = []
     xs1: list[float] = []
@@ -253,7 +266,7 @@ def page_text_from_raw(
                 continue
             line_bbox = line.get("bbox")
             if line_bbox is None:
-                line_bbox = _union_bbox(span.bbox for span in spans)
+                line_bbox = union_bbox(span.bbox for span in spans)
             lines.append(TextLine(page=page_number, bbox=tuple(line_bbox), spans=spans))
     return PageText(page=page_number, lines=lines, figures=list(figures or []))
 
@@ -359,7 +372,10 @@ def classify(
     has_figure: bool = False,
     threshold: Optional[float] = None,
 ) -> str:
-    """分流:含题图或公式密度超阈值 → ``AI_FALLBACK``,否则 ``LOCAL``。"""
+    """分流:含题图、或公式密度超阈值 → ``AI_FALLBACK``(逐题精抽),否则 ``LOCAL``。
+
+    默认阈值 0.0 → 只要题内出现一个乱码/私用区字符就下沉视觉,本地直抽只兜住真正纯文字题。
+    """
 
     if has_figure:
         return AI_FALLBACK
@@ -373,7 +389,7 @@ def figure_regions_by_page(pages: Sequence[PageText]) -> dict[int, list[RectTupl
     return {page.page: list(page.figures) for page in pages if page.figures}
 
 
-def _rects_overlap(a: RectTuple, b: RectTuple, *, pad: float = 0.0) -> bool:
+def rects_overlap(a: RectTuple, b: RectTuple, *, pad: float = 0.0) -> bool:
     return (
         a[0] - pad < b[2]
         and b[0] - pad < a[2]
@@ -392,7 +408,7 @@ def block_has_figure(
 
     for line in block.lines:
         for rect in figure_regions.get(line.page, ()):
-            if _rects_overlap(line.bbox, rect, pad=pad):
+            if rects_overlap(line.bbox, rect, pad=pad):
                 return True
     return False
 
@@ -498,3 +514,92 @@ def render_local_question(block: QuestionBlock) -> Optional[dict]:
     if analysis:
         question["analysis"] = analysis
     return question
+
+
+def question_vertical_bounds(
+    block: QuestionBlock, blocks: Sequence[QuestionBlock]
+) -> tuple[float, float]:
+    """同页相邻题的最近文本行边界,用于把上下留白收紧到题间距内。
+
+    样本页题间距最小仅 ~1.9pt,统一 8pt 留白会让题图切入上/下一题的首行(实测第 13 题
+    题图带出第 14 题残影)。这里取正上方最近行的下沿与正下方最近行的上沿作硬边界;无邻题
+    时退回本题 bbox 的上下沿(= 不收紧)。
+    """
+
+    bbox = block.bbox
+    top: Optional[float] = None
+    bottom: Optional[float] = None
+    for page in block.pages:
+        for other in blocks:
+            if other is block or page not in other.pages:
+                continue
+            for line in other.lines:
+                if line.page != page:
+                    continue
+                x0, y0, x1, y1 = line.bbox
+                if x1 <= bbox[0] or x0 >= bbox[2]:  # 水平不相交:不是同列邻题
+                    continue
+                if y1 <= bbox[1]:
+                    top = y1 if top is None else max(top, y1)
+                elif y0 >= bbox[3]:
+                    bottom = y0 if bottom is None else min(bottom, y0)
+    return (bbox[1] if top is None else top, bbox[3] if bottom is None else bottom)
+
+
+def question_clip_rect(
+    page,
+    block: QuestionBlock,
+    *,
+    pad: float = _QUESTION_CROP_PAD,
+    bounds: Optional[tuple[float, float]] = None,
+):
+    """题块 bbox 加留白后与页面求交,得到单题裁剪矩形(pymupdf.Rect)。
+
+    ``bounds`` 为 ``question_vertical_bounds`` 给出的上下硬边界:留白向内收紧,但绝不越过
+    本题 bbox 自身,也不越出页面。
+    """
+
+    import pymupdf
+
+    x0, y0, x1, y1 = block.bbox
+    top, bottom = y0 - pad, y1 + pad
+    if bounds is not None:
+        top = max(top, min(bounds[0], y0))
+        bottom = min(bottom, max(bounds[1], y1))
+    return pymupdf.Rect(x0 - pad, top, x1 + pad, bottom) & page.rect
+
+
+def render_question_image(
+    file_path: Path,
+    block: QuestionBlock,
+    *,
+    pad: float = _QUESTION_CROP_PAD,
+    scale: float = _QUESTION_CROP_SCALE,
+    bounds: Optional[tuple[float, float]] = None,
+) -> bytes:
+    """把一个题块按 bbox 裁剪渲染成单题 PNG(144 DPI 等效)。
+
+    跨页题(题块横跨两页)无法用单个矩形表达,返回空字节由调用方降级为整页送图。
+    裁剪区域为空/无效时同样返回空字节,不抛异常。``bounds`` 见 ``question_clip_rect``。
+    """
+
+    pages = block.pages
+    if len(pages) != 1:
+        return b""
+
+    try:
+        import pymupdf
+    except ImportError as exc:  # pragma: no cover - 依赖已在 pyproject
+        raise RuntimeError("PyMuPDF is required for PDF question rendering") from exc
+
+    with pymupdf.open(file_path) as document:
+        page = document[pages[0] - 1]
+        clip = question_clip_rect(page, block, pad=pad, bounds=bounds)
+        if clip.is_empty or clip.width < 1 or clip.height < 1:
+            return b""
+        pixmap = page.get_pixmap(
+            clip=clip, matrix=pymupdf.Matrix(scale, scale), alpha=False
+        )
+        if pixmap.width < 1 or pixmap.height < 1:
+            return b""
+        return pixmap.tobytes("png")

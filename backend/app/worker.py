@@ -33,11 +33,14 @@ logger = logging.getLogger(__name__)
 
 
 PDF_BATCH_SIZE = 3
-# 兜底(公式密集/含图题)页的视觉批大小:每批 1 页。
-# 依据 design.md §7 P2「或按兜底页动态调整」+ 真实样本回归:「专题07 函数.pdf」兜底页 ≈ 全部
-# 14 页,若仍 3 页/批送视觉模型,会重现「多页密集排版每批只抓 1-2 题」的漏抽(本方案要修的问题)。
-# 无文本层(扫描件)/ solve 模式仍用 PDF_BATCH_SIZE,行为与改造前一致。
+# 含公式/题图题的视觉批大小(仅**降级路径**使用:`PDF_PER_QUESTION_VISION=False`、无文本层
+# 扫描件、solve 模式)。主路径是逐题精抽,见 `PDF_PER_QUESTION_VISION`。
 PDF_FALLBACK_BATCH_SIZE = 1
+
+# 逐题精抽(主路径):用文本层的题号切块得到精准题边界,把每道含公式/题图的题单独裁剪成
+# 一张题图,1 题 1 次视觉调用,而不是整页 3 页/批盲抓(样本「专题07 函数.pdf」14 页 60 题,
+# 整页批只抓 8 题)。逐题送图时模型每次只需读一道题,识别精度与 token 都更可控。
+PDF_PER_QUESTION_VISION = True
 
 
 def _pdf_page_batches(page_count: int) -> list[list[int]]:
@@ -79,6 +82,70 @@ def _leading_number(content: Optional[str]) -> int:
 
     match = _LEADING_NUMBER_RE.match((content or "").strip())
     return int(match.group(1)) if match else 0
+
+
+async def _question_images(
+    file_path: Path, block, pdf_doc, *, bounds: Optional[tuple] = None
+) -> list[bytes]:
+    """单题送图:单页题块按 bbox 裁剪成一张题图;跨页题/裁剪失败退化为整页送图。
+
+    ``bounds`` 为同页相邻题的最近文本行边界(``text_layer.question_vertical_bounds``),
+    把留白收紧到题间距内,避免单题图切入上/下一题。
+    """
+
+    if len(block.pages) == 1:
+        try:
+            crop = await asyncio.to_thread(
+                text_layer.render_question_image, file_path, block, bounds=bounds
+            )
+        except Exception as exc:  # 裁剪失败不该让整题漏抽,退化为整页送图
+            logger.warning(
+                "PDF import: question crop failed (page %s): %s", block.pages, exc
+            )
+            crop = b""
+        if crop:
+            return [crop]
+    return [
+        pdf_doc.images[page - 1]
+        for page in block.pages
+        if 0 < page <= len(pdf_doc.images)
+    ]
+
+
+def _block_figures_by_page(
+    block,
+    figure_regions: dict[int, list],
+    figures_by_page: dict[int, list[FigureImage]],
+) -> dict[int, list[FigureImage]]:
+    """题块命中的题图(bbox 重叠),按 0 起页索引分组,随该题的题图一起送模型。
+
+    题图区域来自 ``locate_figure_regions``,与 ingest 裁剪题图时调用完全一致,故可按页内
+    顺序与 ``pdf_doc.figures`` 一一对应;数量对不上(理论上不会)时不上送,避免张冠李戴
+    ——题图本身也已包含在题块裁剪图里。
+
+    重叠判据按页取该页文本行的 bbox 并集:跨页题块的行分布在不同页,跨页并集没有几何
+    意义(会误配整页题图)。
+    """
+
+    grouped: dict[int, list[FigureImage]] = {}
+    for page in block.pages:
+        regions = figure_regions.get(page, [])
+        figures = figures_by_page.get(page - 1, [])
+        if len(regions) != len(figures):
+            continue
+        box = text_layer.union_bbox(
+            line.bbox for line in block.lines if line.page == page
+        )
+        if box == (0.0, 0.0, 0.0, 0.0):
+            continue
+        hits = [
+            figure
+            for region, figure in zip(regions, figures)
+            if text_layer.rects_overlap(box, region)
+        ]
+        if hits:
+            grouped[page - 1] = hits
+    return grouped
 
 
 async def _extract_pdf_batch(
@@ -153,11 +220,15 @@ async def _extract_pdf_questions(
     subject_id: Optional[int],
     on_progress: Optional[Callable[[int, int, int, list[dict]], Awaitable[None]]] = None,
 ) -> dict:
-    """PDF 导入编排:本地文本层直抽(主路径) + 仅对兜底页跑视觉模型。
+    """PDF 导入编排:文本层题号切块 → 逐题精抽(主路径) + 整页视觉兜底(降级)。
 
-    纯文字题本地直抽直接进结果(不走 AI,解决视觉模型漏抽);公式密集题/含图题所在页
-    交回现有「整页渲染图 + 视觉模型」通道兜底校正公式与题图引用。无文本层(扫描件)或
-    solve 模式仍整篇走视觉通道,与改造前行为一致。
+    主路径用 ``text_layer.split_questions`` 得到每题的精准边界,把含公式/题图的题单独
+    裁剪成一张题图,1 题 1 次视觉调用(``PDF_PER_QUESTION_VISION``),取代「整页 3 页/批
+    盲抓」——样本「专题07 函数.pdf」14 页 60 题整页批只抓 8 题。真正无公式无题图的纯文字
+    题仍本地直抽(``text_layer.render_local_question``),不走 AI 调用。
+
+    整页批仅保留给降级路径:``PDF_PER_QUESTION_VISION=False``、无文本层(扫描件)或
+    solve 模式,批大小与改造前一致。本地题与视觉题同构,统一走 ``normalize.py`` 单一漏斗。
     """
     pdf_doc = await doc_processor.ingest_pdf(file_path, task_id=task_id)
     if not pdf_doc.images:
@@ -169,7 +240,10 @@ async def _extract_pdf_questions(
         figures_by_page.setdefault(figure.page - 1, []).append(figure)
 
     local_entries: list[tuple[tuple[int, int, int, int], dict]] = []
+    blocks: list = []
+    vision_blocks: list = []
     fallback_page_numbers: set[int] = set()
+    figure_regions: dict[int, list] = {}
     # 无文本层(扫描件)/ solve 模式 = 整篇视觉通道(legacy):批大小保持 PDF_BATCH_SIZE,
     # 与改造前一致;文本层兜底路径每批 1 页(见 PDF_FALLBACK_BATCH_SIZE)。
     legacy_vision = mode == "solve"
@@ -186,34 +260,19 @@ async def _extract_pdf_questions(
             fallback_page_numbers = set(range(len(pdf_doc.images)))
             legacy_vision = True
         else:
-            blocks_by_page: dict[int, list] = {}
-            for block in blocks:
-                for page_number in block.pages:
-                    blocks_by_page.setdefault(page_number, []).append(block)
             for page_text in page_texts:
                 if page_text.page - 1 >= len(pdf_doc.images):
                     continue
-                # 页内无文本(扫描页)或存在兜底题 → 该页整体下沉视觉模型。
-                has_text = any(line.text.strip() for line in page_text.lines)
-                page_blocks = blocks_by_page.get(page_text.page, [])
-                needs_vision = (not has_text) or any(
-                    text_layer.classify(
-                        block,
-                        has_figure=text_layer.block_has_figure(block, figure_regions),
-                    )
-                    == text_layer.AI_FALLBACK
-                    for block in page_blocks
-                )
-                if needs_vision:
+                # 页内无文本(扫描页)→ 该页整页下沉视觉模型:文本层给不出题边界。
+                if not any(line.text.strip() for line in page_text.lines):
                     fallback_page_numbers.add(page_text.page - 1)
             for block in blocks:
-                # 本地题不因同页有兜底题而放弃:视觉模型对纯文字题同样会漏抽,
-                # 本地直抽才是权威版本,重抽件在下方按题干去重。
-                if text_layer.classify(
-                    block,
-                    has_figure=text_layer.block_has_figure(block, figure_regions),
-                ) != text_layer.LOCAL:
+                has_figure = text_layer.block_has_figure(block, figure_regions)
+                if text_layer.classify(block, has_figure=has_figure) != text_layer.LOCAL:
+                    # 含公式/题图 → 逐题精抽(主路径),题块边界来自题号切块。
+                    vision_blocks.append(block)
                     continue
+                # 真正无公式无题图的纯文字题:本地直抽,不走 AI(解决视觉模型漏抽)。
                 question = text_layer.render_local_question(block)
                 if not question:
                     continue
@@ -228,6 +287,11 @@ async def _extract_pdf_questions(
                         question,
                     )
                 )
+            if vision_blocks and not PDF_PER_QUESTION_VISION:
+                # 逐题精抽关闭(降级):视觉题所在页整体按页批送图,与改造前一致。
+                for block in vision_blocks:
+                    for page in block.pages:
+                        fallback_page_numbers.add(page - 1)
 
     local_questions = [question for _, question in local_entries]
     seen_stems = {
@@ -235,17 +299,82 @@ async def _extract_pdf_questions(
         for stem in (_stem_key(question.get("content")) for question in local_questions)
         if len(stem) >= STEM_KEY_MIN_LENGTH
     }
-    accepted_fallback: list[tuple[tuple[int, int, int, int], dict]] = []
+    accepted_vision: list[tuple[tuple[int, int, int, int], dict]] = []
     failed_batches: list[dict] = []
 
-    batches = _pdf_page_batches_for_pages(
+    def _accept_vision(batch_questions: list[dict], *, first_page: int) -> None:
+        """视觉题并入结果:丢弃本地题的重抽件。
+
+        排序键 = (页码, 有无题号, 题号, 落库序):模型未保留题号的题排在同页有题号的题
+        之后,保证落库顺序按「页序 + 题号」稳定;同键按并入先后稳定排序。
+        """
+
+        for question in batch_questions:
+            stem = _stem_key(question.get("content"))
+            if len(stem) >= STEM_KEY_MIN_LENGTH and stem in seen_stems:
+                logger.info(
+                    "PDF import: drop vision question duplicate of local question "
+                    "(page %d)",
+                    first_page,
+                )
+                continue
+            if stem:
+                seen_stems.add(stem)
+            number = _leading_number(question.get("content"))
+            accepted_vision.append(
+                (
+                    (first_page, 0 if number else 1, number, len(accepted_vision)),
+                    question,
+                )
+            )
+
+    # 主路径 = 逐题精抽(1 题 1 次视觉调用);整页批仅在降级路径出现。
+    per_question = bool(vision_blocks) and not legacy_vision and PDF_PER_QUESTION_VISION
+    fallback_batches = _pdf_page_batches_for_pages(
         sorted(fallback_page_numbers),
         batch_size=PDF_BATCH_SIZE if legacy_vision else PDF_FALLBACK_BATCH_SIZE,
     )
-    if on_progress is not None:
-        await on_progress(0, len(batches), len(local_questions), failed_batches)
+    total_batches = (len(vision_blocks) if per_question else 0) + len(fallback_batches)
 
-    for batch_number, page_numbers in enumerate(batches, start=1):
+    if on_progress is not None:
+        await on_progress(0, total_batches, len(local_questions), failed_batches)
+
+    processed = 0
+    if per_question:
+        for block in vision_blocks:
+            first_page = block.pages[0] if block.pages else 1
+            images = await _question_images(
+                file_path,
+                block,
+                pdf_doc,
+                bounds=text_layer.question_vertical_bounds(block, blocks),
+            )
+            if images:
+                batch_questions, batch_failures = await _extract_pdf_batch(
+                    file_path=file_path,
+                    db=db,
+                    task_id=task_id,
+                    filename=filename,
+                    mode=mode,
+                    subject_id=subject_id,
+                    images=images,
+                    page_numbers=[first_page - 1],
+                    figures_by_page=_block_figures_by_page(
+                        block, figure_regions, figures_by_page
+                    ),
+                )
+                failed_batches.extend(batch_failures)
+                _accept_vision(batch_questions, first_page=first_page)
+            processed += 1
+            if on_progress is not None:
+                await on_progress(
+                    processed,
+                    total_batches,
+                    len(local_questions) + len(accepted_vision),
+                    failed_batches,
+                )
+
+    for page_numbers in fallback_batches:
         batch_questions, batch_failures = await _extract_pdf_batch(
             file_path=file_path,
             db=db,
@@ -258,40 +387,24 @@ async def _extract_pdf_questions(
             figures_by_page=figures_by_page,
         )
         failed_batches.extend(batch_failures)
-        first_page = page_numbers[0] + 1 if page_numbers else 1
-        for offset, question in enumerate(batch_questions):
-            stem = _stem_key(question.get("content"))
-            if len(stem) >= STEM_KEY_MIN_LENGTH and stem in seen_stems:
-                logger.info(
-                    "PDF import: drop vision fallback duplicate of local question (page %d)",
-                    first_page,
-                )
-                continue
-            if stem:
-                seen_stems.add(stem)
-            number = _leading_number(question.get("content"))
-            accepted_fallback.append(
-                (
-                    # 排序键 = (页码, 是否有题号, 题号, 批内序号):模型未保留题号的兜底题
-                    # 排在同页有题号的题之后,保证落库顺序按「页序 + 题号」稳定。
-                    (first_page, 0 if number else 1, number, offset),
-                    question,
-                )
-            )
+        _accept_vision(
+            batch_questions, first_page=page_numbers[0] + 1 if page_numbers else 1
+        )
+        processed += 1
         if on_progress is not None:
             await on_progress(
-                batch_number,
-                len(batches),
-                len(local_questions) + len(accepted_fallback),
+                processed,
+                total_batches,
+                len(local_questions) + len(accepted_vision),
                 failed_batches,
             )
 
-    merged = sorted(local_entries + accepted_fallback, key=lambda entry: entry[0])
+    merged = sorted(local_entries + accepted_vision, key=lambda entry: entry[0])
     return {
         "task_id": task_id,
         "image_urls": pdf_doc.image_urls,
         "questions": [question for _, question in merged],
-        "batch_count": len(batches),
+        "batch_count": total_batches,
         "failed_batches": failed_batches,
         "local_count": len(local_questions),
     }

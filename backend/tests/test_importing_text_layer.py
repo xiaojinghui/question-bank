@@ -22,7 +22,10 @@ from app.services.importing.text_layer import (
     formula_density,
     formula_density_threshold,
     page_text_from_raw,
+    question_clip_rect,
+    question_vertical_bounds,
     render_local_question,
+    render_question_image,
     split_questions,
 )
 
@@ -148,18 +151,27 @@ def test_formula_density_counts_control_characters_via_char_ratio():
     assert formula_density(block) == pytest.approx(1 / 13)
 
 
-def test_default_threshold_is_documented_constant():
-    assert PDF_FORMULA_DENSITY_THRESHOLD == 0.15
+def test_default_threshold_is_zero_so_any_garbage_falls_back():
+    """默认阈值 0.0:实测样本 60 题全部含 OMath 乱码,一个乱码位就足以让题干错乱。
+
+    τ=0.15 会把「函数 ( )\\nf x 的部分图象」这类乱码题误判成纯文字题、直抽落库成脏数据。
+    """
+
+    assert PDF_FORMULA_DENSITY_THRESHOLD == 0.0
+    assert classify(_ten_span_block("\ue000")) == AI_FALLBACK
+    assert classify(_block("1. 纯文字题,无公式")) == LOCAL
 
 
-def test_env_threshold_override_affects_classification(monkeypatch):
+def test_env_threshold_override_relaxes_classification(monkeypatch):
     block = _ten_span_block("\ue000")
-    assert 0.0 < formula_density(block) < PDF_FORMULA_DENSITY_THRESHOLD
-    assert classify(block) == LOCAL
-
-    monkeypatch.setenv("PDF_FORMULA_DENSITY_THRESHOLD", "0.01")
-    assert formula_density_threshold() == 0.01
+    assert formula_density(block) == pytest.approx(0.1)
+    # 默认 τ=0.0 → 一个私用区 span 就下沉视觉模型。
     assert classify(block) == AI_FALLBACK
+
+    # 其它学科放宽阈值时,可用环境变量把 0.1 密度的题留在本地直抽。
+    monkeypatch.setenv("PDF_FORMULA_DENSITY_THRESHOLD", "0.2")
+    assert formula_density_threshold() == 0.2
+    assert classify(block) == LOCAL
 
 
 def test_invalid_env_threshold_falls_back_to_constant(monkeypatch):
@@ -184,9 +196,10 @@ def test_classify_boundary_is_strictly_greater_than_threshold():
     assert classify(block, threshold=density - 0.01) == AI_FALLBACK
 
 
-def test_classify_mixed_block_stays_local_below_threshold():
-    # 10 个 span 里 1 个乱码 = 0.1 < 0.15 → 仍走本地直抽。
-    assert classify(_ten_span_block("\ue000")) == LOCAL
+def test_classify_mixed_block_stays_local_only_with_explicit_higher_threshold():
+    # 10 个 span 里 1 个乱码 = 0.1:默认 τ=0.0 下沉视觉;显式放宽到 0.2 才留本地。
+    assert classify(_ten_span_block("\ue000")) == AI_FALLBACK
+    assert classify(_ten_span_block("\ue000"), threshold=0.2) == LOCAL
 
 
 def test_classify_figure_overlap_forces_fallback():
@@ -406,3 +419,204 @@ def test_prelude_page_numbered_notes_are_not_questions():
 
     assert [block.pages for block in blocks] == [[2], [2]]
     assert [block.number for block in blocks] == [1, 2]
+
+
+# --- 题块 bbox 与单题裁剪渲染(逐题精抽送图) --------------------------------
+
+
+def test_question_block_bbox_is_union_of_line_boxes():
+    block = QuestionBlock(
+        label="1.",
+        number=1,
+        lines=[
+            TextLine(page=1, bbox=(10.0, 20.0, 200.0, 32.0), spans=[_span("题干")]),
+            TextLine(page=1, bbox=(30.0, 60.0, 120.0, 72.0), spans=[_span("选项")]),
+        ],
+    )
+
+    assert block.bbox == (10.0, 20.0, 200.0, 72.0)
+
+
+def test_question_block_bbox_is_empty_for_lineless_block():
+    assert QuestionBlock(label="1.", number=1).bbox == (0.0, 0.0, 0.0, 0.0)
+
+
+def _render_marked_pdf(path):
+    """两题各带一块彩色底纹,用于验证单题裁剪只含本题内容。"""
+
+    import pymupdf
+
+    page = pymupdf.open()
+    pdf_page = page.new_page(width=400, height=400)
+    pdf_page.draw_rect(pymupdf.Rect(20, 28, 180, 48), color=None, fill=(1, 0, 0))
+    pdf_page.insert_text((24, 44), "1. red question", fontname="china-s")
+    pdf_page.draw_rect(pymupdf.Rect(20, 288, 180, 308), color=None, fill=(0, 0, 1))
+    pdf_page.insert_text((24, 304), "2. blue question", fontname="china-s")
+    page.save(path)
+    page.close()
+    return path
+
+
+def _crop_colors(png):
+    """返回裁剪图里是否出现红/蓝底纹(>180 主通道、其余 <80)。"""
+
+    import pymupdf
+
+    pixmap = pymupdf.Pixmap(png)
+    red = blue = False
+    for offset in range(0, len(pixmap.samples), pixmap.n):
+        r, g, b = pixmap.samples[offset : offset + 3]
+        red = red or (r > 180 and g < 80 and b < 80)
+        blue = blue or (b > 180 and r < 80 and g < 80)
+    return red, blue
+
+
+def test_render_question_image_crops_only_that_question(tmp_path):
+    """题号 N 的题图只含该题内容:第 1 题的裁剪图有红底纹、不含第 2 题的蓝底纹。"""
+
+    pdf_path = _render_marked_pdf(tmp_path / "marked.pdf")
+    blocks = split_questions(extract_text_layer(pdf_path))
+    assert [block.number for block in blocks] == [1, 2]
+
+    first = render_question_image(pdf_path, blocks[0])
+    second = render_question_image(pdf_path, blocks[1])
+
+    assert first and second
+    assert _crop_colors(first) == (True, False)
+    assert _crop_colors(second) == (False, True)
+
+
+def test_render_question_image_is_bounded_to_question_bbox(tmp_path):
+    """裁剪尺寸 = 题块 bbox + 留白,远小于整页(证明不是整页送图)。"""
+
+    import pymupdf
+
+    pdf_path = _render_marked_pdf(tmp_path / "marked.pdf")
+    page_texts = extract_text_layer(pdf_path)
+    blocks = split_questions(page_texts)
+    block = blocks[0]
+
+    with pymupdf.open(pdf_path) as document:
+        page = document[0]
+        clip = question_clip_rect(page, block)
+        full_height = page.rect.height
+
+    crop = render_question_image(pdf_path, block)
+    pixmap = pymupdf.Pixmap(crop)
+
+    assert pixmap.height == pytest.approx(clip.height * 2, abs=2)
+    assert pixmap.width == pytest.approx(clip.width * 2, abs=2)
+    assert pixmap.height < full_height  # 单题图明显矮于整页图
+
+
+def test_question_clip_rect_clamps_to_page(tmp_path):
+    """页边题块加留白后与页面求交,不越出页面边界。"""
+
+    import pymupdf
+
+    pdf_path = tmp_path / "edge.pdf"
+    with pymupdf.open() as document:
+        page = document.new_page(width=400, height=200)
+        page.insert_text((2, 10), "1. edge", fontname="china-s")
+        document.save(pdf_path)
+
+    pages = extract_text_layer(pdf_path)
+    block = split_questions(pages)[0]
+    with pymupdf.open(pdf_path) as document:
+        clip = question_clip_rect(document[0], block)
+
+    assert clip.y0 >= 0
+    assert clip.x0 >= 0
+    assert clip.y1 <= 200
+    assert clip.x1 <= 400
+    assert block.bbox[0] - clip.x0 <= 8.0 + 1e-6
+
+
+def test_render_question_image_returns_empty_for_cross_page_block(tmp_path):
+    """跨页题无法用单个矩形表达 → 空字节,由调用方退化为整页送图。"""
+
+    pdf_path = _render_marked_pdf(tmp_path / "marked.pdf")
+    block = QuestionBlock(
+        label="1.",
+        number=1,
+        lines=[
+            TextLine(page=1, bbox=(10.0, 20.0, 200.0, 32.0), spans=[_span("题干")]),
+            TextLine(page=2, bbox=(10.0, 20.0, 200.0, 32.0), spans=[_span("续")]),
+        ],
+    )
+
+    assert render_question_image(pdf_path, block) == b""
+
+
+def _stacked(page, number, top):
+    """构造一道位于指定 y 的行块,用于验证留白收紧的上下边界。"""
+
+    return QuestionBlock(
+        label=f"{number}.",
+        number=number,
+        lines=[
+            TextLine(
+                page=page,
+                bbox=(0.0, top, 200.0, top + 12.0),
+                spans=[_span(f"{number}. 题干")],
+            )
+        ],
+    )
+
+
+def test_question_vertical_bounds_clamp_to_neighbour_lines():
+    first, second = _stacked(1, 1, 0.0), _stacked(1, 2, 20.0)
+
+    # 第 1 题下边界收到第 2 题首行上沿;第 2 题上边界收到第 1 题末行下沿。
+    assert question_vertical_bounds(first, [first, second]) == (0.0, 20.0)
+    assert question_vertical_bounds(second, [first, second]) == (12.0, 32.0)
+
+
+def test_question_vertical_bounds_fall_back_to_own_bbox_without_neighbours():
+    only, other_page = _stacked(1, 1, 0.0), _stacked(2, 2, 20.0)
+
+    assert question_vertical_bounds(only, [only]) == (0.0, 12.0)
+    # 其它页的题不算邻题,不收紧留白。
+    assert question_vertical_bounds(only, [only, other_page]) == (0.0, 12.0)
+
+
+def test_question_clip_rect_clamps_padding_to_neighbour_bounds():
+    import pymupdf
+
+    first, second = _stacked(1, 1, 40.0), _stacked(1, 2, 60.0)
+    document = pymupdf.open()
+    page = document.new_page(width=300, height=300)
+    bounds = question_vertical_bounds(first, [first, second])
+
+    loose = question_clip_rect(page, first)
+    clamped = question_clip_rect(page, first, bounds=bounds)
+
+    # 默认 8pt 留白会向上/向下溢出;收紧后恰好停在本题 bbox 边界。
+    assert (loose.y0, loose.y1) == (32.0, 60.0)
+    assert (clamped.y0, clamped.y1) == (40.0, 60.0)
+    document.close()
+
+
+def test_render_question_image_clamps_padding_to_neighbour_question(tmp_path):
+    """题间距极小时(实测样本最小 ~1.9pt),留白收紧 → 第 1 题图不含第 2 题底纹。"""
+
+    import pymupdf
+
+    pdf_path = tmp_path / "tight.pdf"
+    with pymupdf.open() as document:
+        page = document.new_page(width=400, height=200)
+        page.draw_rect(pymupdf.Rect(0, 33, 400, 47), fill=(1, 0, 0))  # 第 2 题字形带
+        page.draw_rect(pymupdf.Rect(0, 19, 400, 32), fill=(0, 0, 1))  # 第 1 题字形带
+        page.insert_text((20, 30), "1. first question", fontname="china-s")
+        page.insert_text((20, 44), "2. second question", fontname="china-s")
+        document.save(pdf_path)
+
+    blocks = split_questions(extract_text_layer(pdf_path))
+    assert [block.number for block in blocks] == [1, 2]
+
+    bounds = question_vertical_bounds(blocks[0], blocks)
+    clamped = render_question_image(pdf_path, blocks[0], bounds=bounds)
+    loose = render_question_image(pdf_path, blocks[0])
+
+    assert _crop_colors(clamped) == (False, True)  # 只有本题底纹
+    assert _crop_colors(loose) == (True, True)  # 不收紧留白则带出第 2 题底纹
