@@ -620,3 +620,279 @@ def test_render_question_image_clamps_padding_to_neighbour_question(tmp_path):
 
     assert _crop_colors(clamped) == (False, True)  # 只有本题底纹
     assert _crop_colors(loose) == (True, True)  # 不收紧留白则带出第 2 题底纹
+
+
+# --- P1-1 页面噪声 / 页眉页脚 / 跨页续行 -------------------------------------
+
+
+def _plain_line(page, text, top, x0=0.0, width=200.0):
+    return TextLine(
+        page=page,
+        bbox=(x0, top, x0 + width, top + 12.0),
+        spans=[_span(text, x0=x0, x1=x0 + width, top=top)],
+    )
+
+
+def test_page_furniture_patterns_do_not_enter_blocks():
+    """页码文字/分页号/分隔线在建块前过滤,不并入上一题。"""
+
+    pages = [
+        _page(1, "1. 题干一", "第 1 页", "3/14"),
+        _page(2, "第 2 页", "2. 题干二", "------"),
+    ]
+
+    blocks = split_questions(pages)
+
+    assert [block.number for block in blocks] == [1, 2]
+    assert [[line.text for line in block.lines] for block in blocks] == [
+        ["1. 题干一"],
+        ["2. 题干二"],
+    ]
+    assert blocks[0].pages == [1]
+
+
+def test_bare_page_number_in_margin_does_not_extend_block():
+    """裸页码(仅数字)在页边重复出现时按页脚剔除:不扩张题块 bbox、不拖成跨页。"""
+
+    pages = []
+    for number in (1, 2, 3):
+        pages.append(
+            PageText(
+                page=number,
+                lines=[
+                    _plain_line(number, "内容行占位", 60.0),
+                    _plain_line(number, f"{number}. 题干{number}", 80.0),
+                    _plain_line(number, str(number), 800.0),
+                ],
+            )
+        )
+
+    blocks = split_questions(pages)
+
+    assert [block.number for block in blocks] == [1, 2, 3]
+    for block in blocks:
+        assert len(block.lines) == 1
+        assert block.pages == [block.number]
+        assert block.bbox[3] < 200  # 页脚 y=800 未进入 bbox
+
+
+def test_repeated_formula_fragments_are_kept():
+    """反例守门:正文里反复出现的单字符/数字行是公式片段,不能当页码删掉。"""
+
+    pages = [
+        PageText(page=1, lines=[
+            _plain_line(1, "1. 题干一", 80.0),
+            _plain_line(1, "2", 100.0),
+            _plain_line(1, "100", 120.0),
+        ]),
+        PageText(page=2, lines=[
+            _plain_line(2, "2. 题干二", 80.0),
+            _plain_line(2, "2", 100.0),
+            _plain_line(2, "100", 120.0),
+        ]),
+    ]
+
+    blocks = split_questions(pages)
+
+    assert [[line.text for line in block.lines] for block in blocks] == [
+        ["1. 题干一", "2", "100"],
+        ["2. 题干二", "2", "100"],
+    ]
+
+
+def test_running_header_is_not_treated_as_section_heading():
+    """运行页眉(与考点标题同形)按多页重复剔除:不截断跨页题的续行。"""
+
+    pages = [
+        PageText(page=1, lines=[
+            _plain_line(1, "考点01 函数", 40.0),
+            _plain_line(1, "1. 第一题题干", 60.0),
+        ]),
+        PageText(page=2, lines=[
+            _plain_line(2, "考点01 函数", 40.0),
+            _plain_line(2, "跨页续行", 60.0),
+            _plain_line(2, "2. 第二题题干", 80.0),
+        ]),
+        PageText(page=3, lines=[
+            _plain_line(3, "考点01 函数", 40.0),
+            _plain_line(3, "3. 第三题题干", 60.0),
+        ]),
+    ]
+
+    blocks = split_questions(pages)
+
+    assert [block.number for block in blocks] == [1, 2, 3]
+    assert [line.text for line in blocks[0].lines] == ["1. 第一题题干", "跨页续行"]
+    assert blocks[0].pages == [1, 2]
+    assert all("考点01" not in line.text for block in blocks for line in block.lines)
+
+
+def test_cross_page_continuation_joins_when_previous_page_is_full():
+    pages = [
+        PageText(page=1, lines=[
+            _plain_line(1, "1. 第一题题干", 60.0),
+            _plain_line(1, "末行贴近页底", 700.0),
+        ]),
+        PageText(page=2, lines=[
+            _plain_line(2, "跨页续行", 60.0),
+            _plain_line(2, "2. 第二题题干", 80.0),
+        ]),
+    ]
+
+    blocks = split_questions(pages)
+
+    assert [line.text for line in blocks[0].lines] == ["1. 第一题题干", "末行贴近页底", "跨页续行"]
+    assert blocks[0].pages == [1, 2]
+
+
+def test_cross_page_stray_line_is_dropped_when_previous_page_not_full():
+    """上一页明显没写满时,下一页的游离行不并入上一题(否则单页题被拖成跨页)。"""
+
+    pages = [
+        PageText(page=1, lines=[_plain_line(1, "1. 第一题题干", 60.0)]),
+        PageText(page=2, lines=[
+            _plain_line(2, "页边残留文字", 600.0),
+            _plain_line(2, "2. 第二题题干", 620.0),
+        ]),
+    ]
+
+    blocks = split_questions(pages)
+
+    assert [block.number for block in blocks] == [1, 2]
+    assert [line.text for line in blocks[0].lines] == ["1. 第一题题干"]
+    assert blocks[0].pages == [1]
+    assert all(
+        "页边残留" not in line.text for block in blocks for line in block.lines
+    )
+
+
+# --- P1-2 答案/解析小节作为切块边界 -----------------------------------------
+
+
+def test_answer_section_numbered_answers_produce_no_ghost_question():
+    """文末答案区「1. A  2. B」不再生成伪题(落库成 content=「A  2. B」)。"""
+
+    pages = [_page(1, "1. 第一题", "2. 第二题", "【参考答案】", "1. A  2. B", "解析略")]
+
+    blocks = split_questions(pages)
+
+    assert [block.number for block in blocks] == [1, 2]
+    assert [line.text for line in blocks[1].lines] == ["2. 第二题"]
+    assert all(
+        "A  2. B" not in line.text and "解析略" not in line.text
+        for block in blocks
+        for line in block.lines
+    )
+
+
+def test_answer_section_ends_at_next_chapter_heading():
+    pages = [
+        _page(
+            1,
+            "1. 第一题",
+            "参考答案与解析",
+            "1. A",
+            "考点02 函数的应用",
+            "1. 新章节第一题",
+        )
+    ]
+
+    blocks = split_questions(pages)
+
+    assert [block.number for block in blocks] == [1, 1]
+    assert [line.text for line in blocks[-1].lines] == ["1. 新章节第一题"]
+
+
+def test_inline_answer_marker_is_not_an_answer_section():
+    """单题答案标记(「【答案】2」)不算答案区,其后仍是正常题目。"""
+
+    pages = [_page(1, "1. 第一题", "【答案】2", "2. 第二题")]
+
+    blocks = split_questions(pages)
+
+    assert [block.number for block in blocks] == [1, 2]
+    assert [line.text for line in blocks[0].lines] == ["1. 第一题", "【答案】2"]
+
+
+# --- P1-6 题号锚点覆盖 ------------------------------------------------------
+
+
+def test_question_label_supports_numeric_leading_stem_and_three_digits():
+    pages = [
+        _page(
+            1,
+            "3. 5个人排成一排",
+            "12. 2x+1=0 的解",
+            "100. 第一百题",
+            "1.5<x<2 且 x>0",
+        )
+    ]
+
+    blocks = split_questions(pages)
+
+    assert [block.number for block in blocks] == [3, 12, 100]
+    # 小数行不是题号,归入当前题。
+    assert [line.text for line in blocks[-1].lines] == ["100. 第一百题", "1.5<x<2 且 x>0"]
+
+
+def test_enum_label_starts_first_block_and_label_is_stripped():
+    pages = [_page(1, "（1）已知集合 A={1}")]
+
+    blocks = split_questions(pages)
+
+    assert [block.number for block in blocks] == [1]
+    assert render_local_question(blocks[0])["content"] == "已知集合 A={1}"
+
+
+def test_bare_enum_label_starts_first_block():
+    pages = [_page(1, "1) 已知集合 B={2}")]
+
+    blocks = split_questions(pages)
+
+    assert [block.number for block in blocks] == [1]
+    assert render_local_question(blocks[0])["content"] == "已知集合 B={2}"
+
+
+def test_enum_numbered_paper_splits_sibling_questions():
+    """整卷用「（n）」编号时,(1)/(2) 是同级新题,应各自成块。"""
+
+    pages = [
+        PageText(page=1, lines=[
+            _plain_line(1, "（1）", 60.0),
+            _plain_line(1, "题干一", 80.0),
+            _plain_line(1, "（2）", 100.0),
+            _plain_line(1, "题干二", 120.0),
+        ])
+    ]
+
+    blocks = split_questions(pages)
+
+    assert [block.number for block in blocks] == [1, 2]
+    assert [line.text for line in blocks[0].lines] == ["（1）", "题干一"]
+
+
+def test_enum_labels_do_not_split_inline_sub_questions():
+    pages = [_page(1, "1. 已知函数 f(x)", "（1）求 f(1)；（2）求 f(2)。")]
+
+    blocks = split_questions(pages)
+
+    assert [block.number for block in blocks] == [1]
+    assert len(blocks[0].lines) == 2
+
+
+def test_enum_labels_do_not_split_indented_sub_items():
+    pages = [
+        PageText(page=1, lines=[
+            _plain_line(1, "1. 已知函数 f(x)。", 60.0, x0=82.0),
+            _plain_line(1, "（1）", 80.0, x0=102.0),
+            _plain_line(1, "求 f(1)；", 100.0, x0=102.0),
+            _plain_line(1, "（2）", 120.0, x0=102.0),
+            _plain_line(1, "求 f(2)。", 140.0, x0=102.0),
+            _plain_line(1, "2. 第二题", 160.0, x0=82.0),
+        ])
+    ]
+
+    blocks = split_questions(pages)
+
+    assert [block.number for block in blocks] == [1, 2]
+    assert len(blocks[0].lines) == 5

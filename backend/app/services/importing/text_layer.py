@@ -44,10 +44,27 @@ _FIGURE_OVERLAP_PAD = 0.0
 # 去重键最小长度:过短题干(如「1. A」)不足以判定重复,避免误删。
 STEM_KEY_MIN_LENGTH = 8
 
-# 题号锚点:行首 1-2 位数字 + 分隔符,且其后紧跟非数字(排除小数点/常数 1.5)。
-_QUESTION_LABEL_RE = re.compile(r"^\s*(\d{1,2})\s*[.．、]\s*(?=[^\d\s])")
+# 题号锚点:行首 1-3 位数字 + 分隔符;分隔符后允许「空白+数字」(题干以数字开头,如
+# 「3. 5个人排成一排」「12. 2x+1=0」),或紧跟非数字(排除 1.5、1.024×10^9 这类数字)。
+_QUESTION_LABEL_RE = re.compile(r"^\s*(\d{1,3})\s*[.．、](?:\s+|(?=[^\d\s]))")
 # 题号独占一行(如「17．」后换行接题干)同样算锚点。
-_QUESTION_LABEL_ONLY_RE = re.compile(r"^\s*(\d{1,2})\s*[.．、]\s*$")
+_QUESTION_LABEL_ONLY_RE = re.compile(r"^\s*(\d{1,3})\s*[.．、]\s*$")
+# 「（1）」「1)」形式的题号。行内小问(「（1）若…（2）求…」)与多小问的题不能切碎,
+# 故只在 :func:`_question_label` 的严格条件下才认作题号(见该函数注释)。
+_ENUM_LABEL_RE = re.compile(r"^\s*[（(]\s*(\d{1,3})\s*[)）]\s*(?=\S)")
+_ENUM_LABEL_ONLY_RE = re.compile(r"^\s*[（(]\s*(\d{1,3})\s*[)）]\s*$")
+_BARE_ENUM_LABEL_RE = re.compile(r"^\s*(\d{1,3})\s*\)\s*(?=\S)")
+_BARE_ENUM_LABEL_ONLY_RE = re.compile(r"^\s*(\d{1,3})\s*\)\s*$")
+# 已经认作题号的「（n）/n)」样式标签(用于判断后续同类标签是不是同级新题)。
+_ENUM_LABEL_ANY_RE = re.compile(r"^\s*[（(]?\s*\d{1,3}\s*[)）]\s*$")
+# 子问缩进容差(pt):比当前题首行缩进更深的小问标签不认作新题号。
+_SUB_ITEM_INDENT = 6.0
+# 与 design.md:111 的差异(显式记录):design 列出「（\d+）」与「一、」两种中文卷常见编号。
+# 「（\d+）」已支持(见 _ENUM_LABEL_*);「一、」「（一）」**未纳入题号锚点**——中文卷里
+# 「一、」「二、」绝大多数是「选择题/填空题/解答题」分节标题,纳入锚点会把分节标题落成
+# 幽灵题;现由 _SECTION_HEADING_RE 作为切块边界处理(不入题)。目标样本「专题07 函数.pdf」
+# 实测 0 行中文数字编号,故该差异对本次交付无影响;若将来遇到以「一、」编号题目的卷子,
+# 需在 _question_label 里按「同级标签重复 + 行内含题干特征」再行判定。
 # 真题/试卷来源标记:用于识别「目录页里的编号说明」与正文题目。
 _QUESTION_SIGNAL_RE = re.compile(r"[（(]\s*20\d{2}\s*[·.・]|高考真题|真题|模拟|联考")
 # 目录/考情页标题:这些页面上的编号列表是考情说明,不是题目。
@@ -66,11 +83,45 @@ _NOISE_LINE_PATTERNS = (
     re.compile(r"^\d+\s*/\s*\d+$"),
     re.compile(r"^[-—_=]{3,}$"),
 )
-# 行首题号(渲染本地题时剥掉)。
-_LEADING_LABEL_RE = re.compile(r"^\s*\d{1,2}\s*[.．、]\s*")
+# 建块时**无条件**过滤的页面噪声:不含裸数字——数学卷里单字符数字行多是公式片段
+# (实测样本 200+ 行如「2」「10」「700」),无条件过滤会把公式切碎;裸页码改用
+# :func:`_page_furniture_lines` 的「同 y 带多页重复」判定(纯数字行落在页边才算页码)。
+_FURNITURE_LINE_PATTERNS = (
+    re.compile(r"^第\s*\d+\s*页(?:\s*/?\s*共?\s*\d+\s*页)?$"),
+    re.compile(r"^共\s*\d+\s*页$"),
+    re.compile(r"^\d+\s*/\s*\d+$"),
+    re.compile(r"^[-—_=]{3,}$"),
+)
+# 行首题号(渲染本地题时剥掉;含「（1）」形式)。
+_LEADING_LABEL_RE = re.compile(
+    r"^\s*(?:\d{1,3}\s*[.．、]|[（(]\s*\d{1,3}\s*[)）]|\d{1,3}\s*\))\s*"
+)
 # 答案/解析小节标记:必须带括号或冒号,避免题干里的「解答下列…」被误当解析。
 _ANSWER_MARKER_RE = re.compile(r"^\s*(?:【参考答案】|【答案】|参考答案[:：]|答案[:：])")
 _ANALYSIS_MARKER_RE = re.compile(r"^\s*(?:【解析】|【详解】|解析[:：]|详解[:：])")
+# 全局答案区标题(**独占一行**):「参考答案」「答案与解析」等,之后的编号列表是答案速查,
+# 不是题目。单题答案/解析标记(「【答案】2」「解析:…」)刻意不算,否则题后紧跟的
+# 下一题会被整段吞掉(题答式讲义常见布局)。
+_ANSWER_SECTION_RE = re.compile(
+    r"^\s*[【\[]?\s*(?:参考答案(?:与解析|与详解)?|答案(?:与|及)解析|答案解析)"
+    r"\s*[】\]]?\s*[:：]?\s*$"
+)
+
+# --- 页眉/页脚(运行噪声)判定 ------------------------------------------------
+# 归一化文本(数字→#、去空白)在 ≥2 页的同一 y 带重复出现 → 页眉/页脚。
+_FURNITURE_Y_TOLERANCE = 8.0
+_FURNITURE_Y_BUCKET = 4.0
+# 归一化后长度下限:更短的行(裸页码、公式片段)只在页边「大片留白」之后才算页脚。
+_FURNITURE_MIN_TEXT = 4
+# 运行页眉/页脚覆盖的页数下限:页数的一半(至少 2 页)。正文里偶然重复的长行(如两页
+# 恰好同样的选项文本)不会达到这个比例。
+_FURNITURE_MIN_PAGE_RATIO = 0.5
+# 页边留白阈值(pt):短行与相邻正文行的间距超过它,才认为它落在页边距(裸页码)。
+_MARGIN_GAP = 20.0
+_DIGITS_RE = re.compile(r"\d+")
+_WHITESPACE_RE = re.compile(r"\s+")
+# 跨页续行:上一页末行距全文内容底 ≤ 该值才认为「上一页写满了」,后续行才并入本题。
+_CONTINUATION_GAP = 60.0
 # 选项行:"A. 内容" / "（A）内容" / "A、内容" / "A：内容"。
 _OPTION_LINE_RE = re.compile(
     r"^\s*(?:[（(]\s*([A-D])\s*[)）]|([A-D])\s*[.．、:：])\s*(.*)$"
@@ -206,17 +257,155 @@ def _is_noise_line(text: str) -> bool:
     return any(pattern.match(text) for pattern in _NOISE_LINE_PATTERNS)
 
 
-def _question_label(text: str) -> Optional[str]:
-    """行首题号锚点;非题号(选项行、小数、普通续行)返回 None。"""
+def _is_furniture_line(text: str) -> bool:
+    """页码文字(「第 N 页」)、分页号(n/m)、分隔线等可无条件过滤的页面噪声。"""
+
+    return any(pattern.match(text) for pattern in _FURNITURE_LINE_PATTERNS)
+
+
+def _furniture_text(text: str) -> str:
+    """页眉/页脚比对用的归一化文本:数字→``#``、去掉空白(页码变化不影响比对)。"""
+
+    return _WHITESPACE_RE.sub("", _DIGITS_RE.sub("#", text))
+
+
+def _page_furniture_lines(pages: Sequence[PageText]) -> set[tuple[int, int]]:
+    """页眉/页脚行 ``{(page, line_index)}``:同文本在同一 y 带跨 ≥2 页重复出现。
+
+    两道防线避免误伤正文:
+
+    - 长文本(归一化长度 ≥ :data:`_FURNITURE_MIN_TEXT`)必须落在本页 y 跨度的上下边缘带
+      (运行页眉/页脚都在页边);
+    - 短文本(裸页码、公式片段)必须是本页最上/最下一行,且与相邻正文行之间有明显留白
+      (≥ :data:`_MARGIN_GAP`),否则数学卷里反复出现的单字符行(``x``/``=``/``2``,
+      实测样本 200+ 行)会被误删。
+    """
+
+    all_band: dict[int, tuple[float, float]] = {}
+    for page in pages:
+        entries = [
+            (line.text.strip(), line.bbox[1], line.bbox[3])
+            for line in page.lines
+            if line.text.strip()
+        ]
+        if not entries:
+            continue
+        all_band[page.page] = (
+            min(item[1] for item in entries),
+            max(item[2] for item in entries),
+        )
+
+    buckets: dict[str, list[tuple[int, int]]] = {}
+    for page in pages:
+        low, high = all_band.get(page.page, (float("-inf"), float("inf")))
+        column = [
+            (line.bbox[1], line.bbox[3], index)
+            for index, line in enumerate(page.lines)
+            if line.text.strip()
+        ]
+        column.sort()
+        margin_candidates: dict[int, float] = {}
+        if len(column) >= 2:
+            margin_candidates[column[0][2]] = column[1][0] - column[0][1]
+            margin_candidates[column[-1][2]] = column[-1][0] - column[-2][1]
+        for index, line in enumerate(page.lines):
+            text = line.text.strip()
+            if not text:
+                continue
+            key_text = _furniture_text(text)
+            y0, y1 = line.bbox[1], line.bbox[3]
+            if len(key_text) >= _FURNITURE_MIN_TEXT:
+                # 题号开头的行是正文内容,运行页眉不会长成「1. …」的样子。
+                if _question_label(text) is not None:
+                    continue
+                if not (y0 <= low + _FURNITURE_Y_TOLERANCE or y1 >= high - _FURNITURE_Y_TOLERANCE):
+                    continue
+            elif margin_candidates.get(index, 0.0) <= _MARGIN_GAP:
+                # 短行(裸页码/公式片段)只有落在页边距(与相邻正文行间有大片留白)才算页脚,
+                # 否则正文里反复出现的数字/单字符行会被误删(实测样本 200+ 行)。
+                continue
+            bucket = round(y0 / _FURNITURE_Y_BUCKET)
+            buckets.setdefault(f"{bucket}:{key_text}", []).append((page.page, index))
+
+    furniture: set[tuple[int, int]] = set()
+    min_pages = max(2, int(len(pages) * _FURNITURE_MIN_PAGE_RATIO + 0.5))
+    for entries in buckets.values():
+        if len({page for page, _ in entries}) >= min_pages:
+            furniture.update(entries)
+    return furniture
+
+
+def _page_content_bottoms(
+    pages: Sequence[PageText], skipped: set[tuple[int, int]]
+) -> dict[int, float]:
+    """每页内容底(过滤页眉/页脚后行的最大 y1),用于判断「上一页是否写满」。"""
+
+    bottoms: dict[int, float] = {}
+    for page in pages:
+        ys = [
+            line.bbox[3]
+            for index, line in enumerate(page.lines)
+            if line.text.strip() and (page.page, index) not in skipped
+        ]
+        if ys:
+            bottoms[page.page] = max(ys)
+    return bottoms
+
+
+def _is_answer_section_heading(text: str) -> bool:
+    """独占一行的全局答案区标题(「【参考答案】」「答案与解析」等)。"""
+
+    return bool(_ANSWER_SECTION_RE.match(text))
+
+
+def _is_enum_label(label: str) -> bool:
+    """标签本身是否为「（n）/n)」样式(用于判断后续同类标签是不是同级新题)。"""
+
+    return bool(_ENUM_LABEL_ANY_RE.match(label))
+
+
+def _question_label(
+    text: str,
+    *,
+    current: Optional[QuestionBlock] = None,
+    x0: Optional[float] = None,
+) -> Optional[str]:
+    """行首题号锚点;非题号(选项行、小数、普通续行、行内小问)返回 None。
+
+    「数字+分隔符」形式总是锚点(题号上限 3 位;分隔符后允许空白+数字,故「3. 5个人」
+    这类数字开头题干不会漏)。「（n）/n)」形式**只在两种情况下**算题号,以免把一道多小问
+    的题切碎(样本实测 30+ 处「（1）…（2）…」):
+
+    1. 本题块尚未建立(文首/章节标题之后的第一题);或
+    2. 当前题号本身就是「（n）」样式(整卷用小括号编号)。
+
+    另外,小括号标签的缩进比当前题更深时不认作题号(子问)。
+    """
 
     match = _QUESTION_LABEL_RE.match(text) or _QUESTION_LABEL_ONLY_RE.match(text)
-    if not match:
+    if match:
+        return match.group(0).strip()
+    if current is not None and not _is_enum_label(current.label):
         return None
-    return match.group(0).strip()
+    for pattern in (
+        _ENUM_LABEL_ONLY_RE,
+        _BARE_ENUM_LABEL_ONLY_RE,
+        _ENUM_LABEL_RE,
+        _BARE_ENUM_LABEL_RE,
+    ):
+        match = pattern.match(text)
+        if match is None:
+            continue
+        if current is not None and x0 is not None:
+            first_line = current.lines[0].bbox[0] if current.lines else x0
+            if x0 > first_line + _SUB_ITEM_INDENT:
+                return None
+        return match.group(0).strip()
+    return None
 
 
 def _label_number(label: str) -> int:
-    match = re.match(r"\d+", label)
+    match = re.search(r"\d+", label)
     return int(match.group(0)) if match else 0
 
 
@@ -307,25 +496,49 @@ def extract_text_layer(file_path: Path, *, detect_figures: bool = True) -> list[
 
 
 def split_questions(pages: Sequence[PageText]) -> list[QuestionBlock]:
-    """按行首题号锚点切块;考点标题与文首非题目文字只作边界,不入题。
+    """按行首题号锚点切块;考点标题、页面噪声与答案区只作边界,不入题。
 
-    - 只认行首 1-2 位数字 + 分隔符(排除选项行、小数、公式常数);
-    - 题号独占一行(「17．」后换行接题干)也算锚点;
+    - 数字题号:行首 1-3 位数字 + 分隔符(排除选项行、小数、公式常数),题号独占一行
+      (「17．」)也算锚点;「（n）/n)」见 :func:`_question_label`;
+    - 页面噪声:页码文字/分页号/分隔线无条件过滤;页眉页脚按「同文本在同一 y 带跨 ≥2 页
+      重复」排除(见 :func:`_page_furniture_lines`)——否则运行页眉会被当成章节标题截断
+      跨页题,页脚会被并进题块把单页题拖成跨页(逐题裁剪退化为整页送图);
+    - 答案区:独占一行的「参考答案/答案与解析」之后是编号答案列表,不再建新题块,
+      直到下一个章节标题;
+    - 跨页续行:仅当上一页写满(末行接近全文内容底)时才并入本题;
     - 目录/考情页上的编号说明按页整体抑制(见 :func:`_prelude_pages`)。
     """
 
     prelude_pages = _prelude_pages(pages)
+    furniture = _page_furniture_lines(pages)
+    skipped = furniture | {
+        (page.page, index)
+        for page in pages
+        for index, line in enumerate(page.lines)
+        if line.text.strip() and _is_furniture_line(line.text.strip())
+    }
+    page_bottoms = _page_content_bottoms(pages, skipped)
+    content_bottom = max(page_bottoms.values(), default=0.0)
+
     blocks: list[QuestionBlock] = []
     current: Optional[QuestionBlock] = None
+    answer_section = False
     for page in pages:
-        for line in page.lines:
+        for index, line in enumerate(page.lines):
             text = line.text.strip()
-            if not text:
+            if not text or (page.page, index) in skipped:
                 continue
             if _is_section_heading(text):
                 current = None
+                answer_section = False
                 continue
-            label = _question_label(text)
+            if _is_answer_section_heading(text):
+                current = None
+                answer_section = True
+                continue
+            if answer_section:
+                continue
+            label = _question_label(text, current=current, x0=line.bbox[0])
             if label:
                 if page.page in prelude_pages:
                     current = None
@@ -335,8 +548,23 @@ def split_questions(pages: Sequence[PageText]) -> list[QuestionBlock]:
                 )
                 blocks.append(current)
                 continue
-            if current is not None:
-                current.lines.append(line)
+            if current is None:
+                continue
+            previous_page = current.lines[-1].page
+            if previous_page != page.page and (
+                content_bottom - page_bottoms.get(previous_page, 0.0)
+                > _CONTINUATION_GAP
+            ):
+                # 上一页明显没写满:这行不是它的跨页续行(多为页边残留文字),不并入,
+                # 免得把单页题拖成跨页。
+                logger.info(
+                    "PDF text layer: drop stray line on page %d (prev page %d not full): %r",
+                    page.page,
+                    previous_page,
+                    text[:40],
+                )
+                continue
+            current.lines.append(line)
     return blocks
 
 

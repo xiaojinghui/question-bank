@@ -573,7 +573,14 @@ async def test_pdf_extract_per_question_calls_once_per_question_at_sample_scale(
 
     per_page = 15
     pages = [
-        _page_text(page, *[f"{n}. 已知 \ue000 成立" for n in range(1, per_page + 1)])
+        # 每页题干的文字内容不同,贴近真实卷面(逐字重复的行会被 P1-1 的页眉判定当成运行页眉)。
+        _page_text(
+            page,
+            *[
+                f"{n}. {'一二三四'[page - 1]}组第{n}题含 \ue000 公式"
+                for n in range(1, per_page + 1)
+            ],
+        )
         for page in range(1, 5)
     ]
     _stub_question_crop(monkeypatch)
@@ -796,7 +803,7 @@ async def test_pdf_extract_cross_page_block_matches_figures_per_page(monkeypatch
     page1.figures = [(0.0, 0.0, 200.0, 12.0)]  # 覆盖本页本题行
     page2 = text_layer_module.PageText(
         page=2,
-        lines=[_line(2, "续行 \ue001", top=200.0)],
+        lines=[_line(2, "续行 \ue001", top=20.0)],
         figures=[(0.0, 0.0, 200.0, 12.0)],  # 只与本页页眉重叠,离本题行很远
     )
     figures = [
@@ -819,4 +826,160 @@ async def test_pdf_extract_cross_page_block_matches_figures_per_page(monkeypatch
     assert [call["images"] for call in calls] == [[b"page-1", b"page-2"]]
     # 跨页并集 (0,0,200,212) 会把第 2 页页眉题图也算进来;按页取并集则只带第 1 页题图。
     assert calls[0]["figures"] == ["/static/media/t/fig-1-1.png"]
+    assert len(result["questions"]) == 1
+
+
+# --- P1-3 去重键:题干 + 选项指纹,本地题按页比对 --------------------------
+
+
+async def test_pdf_extract_keeps_same_stem_questions_with_different_options(
+    monkeypatch, tmp_path
+):
+    """视觉模型在同一次调用里返回两道公共题干、选项不同的题 → 都要保留。
+
+    只按题干去重(修复前)会把第二道静默丢掉,与本需求「不再漏题」直接冲突。
+    """
+
+    pages = [_page_text(1, "1. 已知 \ue000 成立")]
+    batch_returns = [
+        [
+            {
+                "content": "1. 下列说法正确的是",
+                "q_type": "single_choice",
+                "options": ["A. 甲", "B. 乙"],
+            },
+            {
+                "content": "2. 下列说法正确的是",
+                "q_type": "single_choice",
+                "options": ["A. 丙", "B. 丁"],
+            },
+        ]
+    ]
+
+    _, result = await _run(
+        monkeypatch,
+        tmp_path,
+        pages=pages,
+        images=[b"page-1"],
+        batch_returns=batch_returns,
+    )
+
+    assert result["local_count"] == 0
+    assert [question["content"] for question in result["questions"]] == [
+        "1. 下列说法正确的是",
+        "2. 下列说法正确的是",
+    ]
+    assert [question["options"] for question in result["questions"]] == [
+        ["A. 甲", "B. 乙"],
+        ["A. 丙", "B. 丁"],
+    ]
+
+
+async def test_pdf_extract_keeps_vision_question_with_same_stem_but_other_options(
+    monkeypatch, tmp_path
+):
+    """同页本地题与视觉题题干相同但选项不同 → 是两道题,不能当重抽件丢弃。"""
+
+    pages = [
+        _page_text(
+            1,
+            "1. 下列说法正确的是",
+            "A. 甲",
+            "B. 乙",
+            "2. 已知 \ue000 成立",
+        )
+    ]
+    batch_returns = [
+        [
+            {
+                "content": "1. 下列说法正确的是",
+                "q_type": "single_choice",
+                "options": ["A. 丙", "B. 丁"],
+            },
+            {"content": "2. 已知 $f(x)=3$ 成立", "q_type": "free_response"},
+        ]
+    ]
+
+    _, result = await _run(
+        monkeypatch,
+        tmp_path,
+        pages=pages,
+        images=[b"page-1"],
+        batch_returns=batch_returns,
+    )
+
+    assert result["local_count"] == 1
+    contents = [question["content"] for question in result["questions"]]
+    assert contents == [
+        "下列说法正确的是",
+        "1. 下列说法正确的是",
+        "2. 已知 $f(x)=3$ 成立",
+    ]
+    assert result["questions"][1]["options"] == ["A. 丙", "B. 丁"]
+
+
+async def test_pdf_extract_still_drops_identical_vision_duplicate_of_local(
+    monkeypatch, tmp_path
+):
+    """同页同题干同选项的视觉重抽件仍被丢弃(本地直抽是权威版本)。"""
+
+    pages = [
+        _page_text(
+            1,
+            "1. 下列说法正确的是",
+            "A. 甲",
+            "B. 乙",
+            "2. 已知 \ue000 成立",
+        )
+    ]
+    batch_returns = [
+        [
+            {
+                "content": "1. 下列说法正确的是",
+                "q_type": "single_choice",
+                "options": ["A. 甲", "B. 乙"],
+            },
+            {"content": "2. 已知 $f(x)=3$ 成立", "q_type": "free_response"},
+        ]
+    ]
+
+    _, result = await _run(
+        monkeypatch,
+        tmp_path,
+        pages=pages,
+        images=[b"page-1"],
+        batch_returns=batch_returns,
+    )
+
+    assert result["local_count"] == 1
+    assert [question["content"] for question in result["questions"]] == [
+        "下列说法正确的是",
+        "2. 已知 $f(x)=3$ 成立",
+    ]
+
+
+async def test_pdf_extract_dedupes_vision_duplicate_across_page_batches(
+    monkeypatch, tmp_path
+):
+    """降级按页批路径:跨页题被相邻两页批各抽一次 → 只保留一件(视觉题之间仍去重)。"""
+
+    monkeypatch.setattr(worker_module, "PDF_PER_QUESTION_VISION", False)
+    pages = [
+        _page_text(1, "1. 已知 \ue000 跨页题"),
+        _page_text(2, "1. 已知 \ue001 续行"),
+    ]
+    duplicate = {
+        "content": "1. 已知函数 $f(x)$ 在区间上的跨页题",
+        "q_type": "free_response",
+    }
+    batch_returns = [[dict(duplicate)], [dict(duplicate)]]
+
+    _, result = await _run(
+        monkeypatch,
+        tmp_path,
+        pages=pages,
+        images=[b"page-1", b"page-2"],
+        batch_returns=batch_returns,
+    )
+
     assert len(result["questions"]) == 1

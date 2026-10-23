@@ -77,6 +77,20 @@ def _stem_key(content: Optional[str]) -> str:
     return _STEM_STRIP_RE.sub("", text)
 
 
+def _question_digest(question: dict) -> Optional[str]:
+    """去重指纹 = 归一化题干 + 选项指纹;题干过短(< ``STEM_KEY_MIN_LENGTH``)不参与去重。
+
+    只比对题干会误删不同题:公共题干(「下列说法正确的是」)配不同选项是两道不同的题,
+    故选项按序一起入指纹(同一题在本地/视觉两条通道下选项文本一致)。
+    """
+
+    stem = _stem_key(question.get("content"))
+    if len(stem) < STEM_KEY_MIN_LENGTH:
+        return None
+    options = question.get("options") or []
+    return f"{stem}||opts:{','.join(_stem_key(str(option)) for option in options)}"
+
+
 def _leading_number(content: Optional[str]) -> int:
     """题干里保留的题号;模型未保留时返回 0。"""
 
@@ -240,6 +254,8 @@ async def _extract_pdf_questions(
         figures_by_page.setdefault(figure.page - 1, []).append(figure)
 
     local_entries: list[tuple[tuple[int, int, int, int], dict]] = []
+    # 本地题指纹 → 该题所在页(1 起)集合:用于「本地题 vs 同页视觉题」去重。
+    local_digest_pages: dict[str, set[int]] = {}
     blocks: list = []
     vision_blocks: list = []
     fallback_page_numbers: set[int] = set()
@@ -276,6 +292,11 @@ async def _extract_pdf_questions(
                 question = text_layer.render_local_question(block)
                 if not question:
                     continue
+                digest = _question_digest(question)
+                if digest is not None:
+                    local_digest_pages.setdefault(digest, set()).update(
+                        block.pages or [block.pages[0] if block.pages else 1]
+                    )
                 local_entries.append(
                     (
                         (
@@ -294,32 +315,43 @@ async def _extract_pdf_questions(
                         fallback_page_numbers.add(page - 1)
 
     local_questions = [question for _, question in local_entries]
-    seen_stems = {
-        stem
-        for stem in (_stem_key(question.get("content")) for question in local_questions)
-        if len(stem) >= STEM_KEY_MIN_LENGTH
-    }
     accepted_vision: list[tuple[tuple[int, int, int, int], dict]] = []
+    seen_vision_digests: set[str] = set()
     failed_batches: list[dict] = []
 
-    def _accept_vision(batch_questions: list[dict], *, first_page: int) -> None:
-        """视觉题并入结果:丢弃本地题的重抽件。
+    def _accept_vision(
+        batch_questions: list[dict], *, pages: set[int], first_page: int
+    ) -> None:
+        """视觉题并入结果,并丢弃重复件。
+
+        重复判定用「题干 + 选项」指纹,分两级:
+
+        - 本地题优先:同指纹的本地题落在本批页集合内 → 丢弃视觉重抽件(本地直抽是权威版);
+        - 视觉题之间:同指纹(不看页码)只保留先到的一件 —— 跨页题在相邻页批里会被重抽,
+          靠这一级去重(页批的 ``first_page`` 是批首页,不能当题所在页用)。
 
         排序键 = (页码, 有无题号, 题号, 落库序):模型未保留题号的题排在同页有题号的题
         之后,保证落库顺序按「页序 + 题号」稳定;同键按并入先后稳定排序。
         """
 
         for question in batch_questions:
-            stem = _stem_key(question.get("content"))
-            if len(stem) >= STEM_KEY_MIN_LENGTH and stem in seen_stems:
-                logger.info(
-                    "PDF import: drop vision question duplicate of local question "
-                    "(page %d)",
-                    first_page,
-                )
-                continue
-            if stem:
-                seen_stems.add(stem)
+            digest = _question_digest(question)
+            if digest is not None:
+                local_pages = local_digest_pages.get(digest)
+                if local_pages and local_pages & pages:
+                    logger.info(
+                        "PDF import: drop vision question duplicate of local question "
+                        "(pages %s)",
+                        sorted(local_pages & pages),
+                    )
+                    continue
+                if digest in seen_vision_digests:
+                    logger.info(
+                        "PDF import: drop duplicate vision question (page %d)",
+                        first_page,
+                    )
+                    continue
+                seen_vision_digests.add(digest)
             number = _leading_number(question.get("content"))
             accepted_vision.append(
                 (
@@ -364,7 +396,11 @@ async def _extract_pdf_questions(
                     ),
                 )
                 failed_batches.extend(batch_failures)
-                _accept_vision(batch_questions, first_page=first_page)
+                _accept_vision(
+                    batch_questions,
+                    pages=set(block.pages) or {first_page},
+                    first_page=first_page,
+                )
             processed += 1
             if on_progress is not None:
                 await on_progress(
@@ -388,7 +424,9 @@ async def _extract_pdf_questions(
         )
         failed_batches.extend(batch_failures)
         _accept_vision(
-            batch_questions, first_page=page_numbers[0] + 1 if page_numbers else 1
+            batch_questions,
+            pages={index + 1 for index in page_numbers},
+            first_page=page_numbers[0] + 1 if page_numbers else 1,
         )
         processed += 1
         if on_progress is not None:
