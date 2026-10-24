@@ -99,29 +99,57 @@ def _leading_number(content: Optional[str]) -> int:
 
 
 async def _question_images(
-    file_path: Path, block, pdf_doc, *, bounds: Optional[tuple] = None
+    file_path: Path,
+    block,
+    pdf_doc,
+    *,
+    bounds: Optional[tuple] = None,
+    bounds_by_page: Optional[dict[int, tuple[float, float]]] = None,
 ) -> list[bytes]:
-    """单题送图:单页题块按 bbox 裁剪成一张题图;跨页题/裁剪失败退化为整页送图。
+    """单题送图:单页题块裁一张题图,跨页题块按页两段裁剪竖拼成一张题图。
 
-    ``bounds`` 为同页相邻题的最近文本行边界(``text_layer.question_vertical_bounds``),
-    把留白收紧到题间距内,避免单题图切入上/下一题。
+    ``bounds`` 为单页题的同页相邻题文本行边界(``text_layer.question_vertical_bounds``),
+    ``bounds_by_page`` 为跨页题按页的同类边界
+    (``text_layer.question_vertical_bounds_by_page``),都把留白收紧到题间距内,避免题图
+    切入上/下一题。
+
+    裁剪/拼图失败或结果为空时不漏抽:退化为该题涉及的整页送图(题图随之送)。
     """
 
-    if len(block.pages) == 1:
+    pages = block.pages
+    if len(pages) == 1:
         try:
             crop = await asyncio.to_thread(
                 text_layer.render_question_image, file_path, block, bounds=bounds
             )
         except Exception as exc:  # 裁剪失败不该让整题漏抽,退化为整页送图
             logger.warning(
-                "PDF import: question crop failed (page %s): %s", block.pages, exc
+                "PDF import: question crop failed (page %s): %s", pages, exc
+            )
+            crop = b""
+        if crop:
+            return [crop]
+    elif len(pages) > 1:
+        try:
+            crop = await asyncio.to_thread(
+                text_layer.render_cross_page_image,
+                file_path,
+                block,
+                bounds_by_page=bounds_by_page,
+            )
+        except Exception as exc:  # 拼图失败同样退化为整页送图,不整题漏抽
+            logger.warning(
+                "PDF import: cross-page question stitching failed (pages %s): %s; "
+                "falling back to full page images",
+                pages,
+                exc,
             )
             crop = b""
         if crop:
             return [crop]
     return [
         pdf_doc.images[page - 1]
-        for page in block.pages
+        for page in pages
         if 0 < page <= len(pdf_doc.images)
     ]
 
@@ -374,13 +402,28 @@ async def _extract_pdf_questions(
     processed = 0
     if per_question:
         for block in vision_blocks:
-            first_page = block.pages[0] if block.pages else 1
-            images = await _question_images(
-                file_path,
-                block,
-                pdf_doc,
-                bounds=text_layer.question_vertical_bounds(block, blocks),
-            )
+            pages = block.pages
+            first_page = pages[0] if pages else 1
+            if len(pages) > 1:
+                # 跨页题按页算上下硬边界,再两段裁剪竖拼成单张题图(逐题精抽语义不变)。
+                images = await _question_images(
+                    file_path,
+                    block,
+                    pdf_doc,
+                    bounds_by_page={
+                        page: text_layer.question_vertical_bounds_by_page(
+                            block, blocks, page
+                        )
+                        for page in pages
+                    },
+                )
+            else:
+                images = await _question_images(
+                    file_path,
+                    block,
+                    pdf_doc,
+                    bounds=text_layer.question_vertical_bounds(block, blocks),
+                )
             if images:
                 batch_questions, batch_failures = await _extract_pdf_batch(
                     file_path=file_path,
@@ -390,7 +433,7 @@ async def _extract_pdf_questions(
                     mode=mode,
                     subject_id=subject_id,
                     images=images,
-                    page_numbers=[first_page - 1],
+                    page_numbers=[page - 1 for page in pages],
                     figures_by_page=_block_figures_by_page(
                         block, figure_regions, figures_by_page
                     ),

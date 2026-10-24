@@ -605,13 +605,22 @@ async def test_pdf_extract_per_question_calls_once_per_question_at_sample_scale(
     assert len(result["questions"]) == 60
 
 
-async def test_pdf_extract_per_question_cross_page_question_degrades_to_page_images(
+async def test_pdf_extract_per_question_stitches_cross_page_question_into_one_image(
     monkeypatch, tmp_path
 ):
-    """跨页题无法用单个矩形裁剪 → 退化为整页送图(题块涉及的页都送)。"""
+    """跨页题 → 按页两段裁剪拼成 1 张题图,并按页传入上下边界(不再是两张整页图)。"""
 
     pages = [_page_text(1, "1. 已知 \ue000 跨页题"), _page_text(2, "续行 \ue001")]
+    stitched = []
     calls = []
+
+    def _render_cross_page(file_path, block, **kwargs):
+        stitched.append(
+            {"pages": list(block.pages), "bounds": kwargs.get("bounds_by_page")}
+        )
+        return b"stitched-cross"
+
+    monkeypatch.setattr(text_layer_module, "render_cross_page_image", _render_cross_page)
 
     _, result = await _run(
         monkeypatch,
@@ -624,7 +633,79 @@ async def test_pdf_extract_per_question_cross_page_question_degrades_to_page_ima
         ),
     )
 
-    # 真实 render_question_image 对跨页题块返回 b"",调用方退化整页送图。
+    assert [call["images"] for call in calls] == [[b"stitched-cross"]]
+    assert stitched == [
+        {"pages": [1, 2], "bounds": {1: (0.0, 12.0), 2: (0.0, 12.0)}}
+    ]
+    assert result["batch_count"] == 1
+    assert len(result["questions"]) == 1
+
+
+async def test_pdf_extract_cross_page_question_sends_figures_from_both_pages(
+    monkeypatch, tmp_path
+):
+    """page_numbers 传全页 → 第二页题图不再被 page_numbers 过滤掉(P2-1 修复)。"""
+
+    page1 = _page_text(1, "1. 已知 \ue000 跨页题")
+    page1.figures = [(0.0, 0.0, 200.0, 12.0)]  # 覆盖第 1 页本题行
+    page2 = text_layer_module.PageText(
+        page=2,
+        lines=[_line(2, "续行 \ue001", top=20.0)],
+        figures=[(0.0, 20.0, 200.0, 32.0)],  # 覆盖第 2 页本题续行
+    )
+    figures = [
+        FigureImage(page=1, data=b"f1", url="/static/media/t/fig-1-1.png"),
+        FigureImage(page=2, data=b"f2", url="/static/media/t/fig-2-1.png"),
+    ]
+    monkeypatch.setattr(
+        text_layer_module,
+        "render_cross_page_image",
+        lambda *args, **kwargs: b"stitched-cross",
+    )
+    calls = []
+
+    _, result = await _run(
+        monkeypatch,
+        tmp_path,
+        pages=[page1, page2],
+        images=[b"page-1", b"page-2"],
+        figures=figures,
+        process_pdf=_record_sent_images(
+            calls, [[{"content": "1. 跨页题", "q_type": "free_response"}]]
+        ),
+    )
+
+    assert [call["images"] for call in calls] == [[b"stitched-cross"]]
+    assert calls[0]["figures"] == [
+        "/static/media/t/fig-1-1.png",
+        "/static/media/t/fig-2-1.png",
+    ]
+    assert len(result["questions"]) == 1
+
+
+async def test_pdf_extract_per_question_cross_page_stitch_failure_falls_back_to_pages(
+    monkeypatch, tmp_path
+):
+    """拼图抛异常 → 退化为整页送图(题块涉及的页都送),不整题漏抽。"""
+
+    pages = [_page_text(1, "1. 已知 \ue000 跨页题"), _page_text(2, "续行 \ue001")]
+
+    def _render_cross_page(file_path, block, **kwargs):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(text_layer_module, "render_cross_page_image", _render_cross_page)
+    calls = []
+
+    _, result = await _run(
+        monkeypatch,
+        tmp_path,
+        pages=pages,
+        images=[b"page-1", b"page-2"],
+        process_pdf=_record_sent_images(
+            calls, [[{"content": "1. 跨页题", "q_type": "free_response"}]]
+        ),
+    )
+
     assert [call["images"] for call in calls] == [[b"page-1", b"page-2"]]
     assert result["batch_count"] == 1
     assert len(result["questions"]) == 1

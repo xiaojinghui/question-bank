@@ -31,6 +31,8 @@ _FORMULA_DENSITY_ENV = "PDF_FORMULA_DENSITY_THRESHOLD"
 # 题块 → 单题 PNG 的裁剪参数:留白与题图裁剪(_crop_figure)一致,避免截断上下标/根号。
 _QUESTION_CROP_PAD = 8.0
 _QUESTION_CROP_SCALE = 2.0
+# 跨页题两段拼图之间的白色分隔带高度(px,缩放后);仅用于视觉分层,不承载内容。
+_CROSS_PAGE_SEPARATOR_PX = 16
 
 LOCAL = "local"
 AI_FALLBACK = "ai_fallback"
@@ -188,6 +190,22 @@ class QuestionBlock:
     def spans(self) -> Iterator[TextSpan]:
         for line in self.lines:
             yield from line.spans
+
+
+def page_lines(block: QuestionBlock, page: int) -> list[TextLine]:
+    """题块在指定页内的文本行(跨页题按页分组:上页行/下页行各自成段)。"""
+
+    return [line for line in block.lines if line.page == page]
+
+
+def page_bbox(block: QuestionBlock, page: int) -> RectTuple:
+    """题块在指定页内文本行的 bbox 并集;该页无行时返回全零矩形。
+
+    跨页题横跨两套页面坐标系,``QuestionBlock.bbox`` 的跨页并集没有几何意义(review
+    P2-4),裁剪一律按页取 bbox。
+    """
+
+    return union_bbox(line.bbox for line in page_lines(block, page))
 
 
 def formula_density_threshold() -> float:
@@ -774,22 +792,55 @@ def question_vertical_bounds(
     return (bbox[1] if top is None else top, bbox[3] if bottom is None else bottom)
 
 
+def question_vertical_bounds_by_page(
+    block: QuestionBlock, blocks: Sequence[QuestionBlock], page: int
+) -> tuple[float, float]:
+    """``question_vertical_bounds`` 的按页版本:只用该页内其它题的邻行收紧边界。
+
+    跨页题的上下硬边界必须逐页算 —— 跨页并集会让另一页的邻题行参与比较,得到错误边界。
+    ``box`` 取 ``page_bbox(block, page)``;该页内无上下邻题时退回该页 bbox 的上下沿
+    (= 不收紧留白,但也绝不带入该页其它内容)。
+    """
+
+    box = page_bbox(block, page)
+    top: Optional[float] = None
+    bottom: Optional[float] = None
+    for other in blocks:
+        if other is block:
+            continue
+        for line in other.lines:
+            if line.page != page:
+                continue
+            x0, y0, x1, y1 = line.bbox
+            if x1 <= box[0] or x0 >= box[2]:  # 水平不相交:不是同列邻题
+                continue
+            if y1 <= box[1]:
+                top = y1 if top is None else max(top, y1)
+            elif y0 >= box[3]:
+                bottom = y0 if bottom is None else min(bottom, y0)
+    return (box[1] if top is None else top, box[3] if bottom is None else bottom)
+
+
 def question_clip_rect(
     page,
     block: QuestionBlock,
     *,
     pad: float = _QUESTION_CROP_PAD,
     bounds: Optional[tuple[float, float]] = None,
+    box: Optional[RectTuple] = None,
 ):
     """题块 bbox 加留白后与页面求交,得到单题裁剪矩形(pymupdf.Rect)。
 
     ``bounds`` 为 ``question_vertical_bounds`` 给出的上下硬边界:留白向内收紧,但绝不越过
     本题 bbox 自身,也不越出页面。
+
+    ``box`` 为裁剪依据的 bbox,默认 ``block.bbox``;跨页题必须逐页传
+    ``page_bbox(block, page)`` —— 跨页并集横跨两套 y 坐标,没有几何意义。
     """
 
     import pymupdf
 
-    x0, y0, x1, y1 = block.bbox
+    x0, y0, x1, y1 = block.bbox if box is None else box
     top, bottom = y0 - pad, y1 + pad
     if bounds is not None:
         top = max(top, min(bounds[0], y0))
@@ -807,7 +858,8 @@ def render_question_image(
 ) -> bytes:
     """把一个题块按 bbox 裁剪渲染成单题 PNG(144 DPI 等效)。
 
-    跨页题(题块横跨两页)无法用单个矩形表达,返回空字节由调用方降级为整页送图。
+    跨页题(题块横跨两页)无法用单个矩形表达,返回空字节,由调用方改走
+    ``render_cross_page_image``(拼图失败再降级整页送图)。
     裁剪区域为空/无效时同样返回空字节,不抛异常。``bounds`` 见 ``question_clip_rect``。
     """
 
@@ -831,3 +883,92 @@ def render_question_image(
         if pixmap.width < 1 or pixmap.height < 1:
             return b""
         return pixmap.tobytes("png")
+
+
+def _stack_png_segments(segments: Sequence[bytes], separator_px: int) -> bytes:
+    """把若干 PNG 段按上下顺序竖拼,段间插入白色分隔带,整体重新编码为 PNG。"""
+
+    import io
+
+    from PIL import Image
+
+    images = []
+    for segment in segments:
+        with Image.open(io.BytesIO(segment)) as handle:
+            images.append(handle.convert("RGB"))
+    width = max(image.width for image in images)
+    height = sum(image.height for image in images) + separator_px * (len(images) - 1)
+    canvas = Image.new("RGB", (width, height), (255, 255, 255))
+    offset = 0
+    for image in images:
+        canvas.paste(image, (0, offset))
+        offset += image.height + separator_px
+    buffer = io.BytesIO()
+    canvas.save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+def render_cross_page_image(
+    file_path: Path,
+    block: QuestionBlock,
+    *,
+    pad: float = _QUESTION_CROP_PAD,
+    scale: float = _QUESTION_CROP_SCALE,
+    bounds_by_page: Optional[Mapping[int, tuple[float, float]]] = None,
+) -> bytes:
+    """把跨页题按页裁成两段、竖拼成单张 PNG(144 DPI 等效)。
+
+    跨页题无法用单个矩形表达:这里对 ``block.pages`` 逐页用 ``page_bbox(block, page)``
+    裁剪(禁止跨页 ``block.bbox`` 并集),再把非空段按页序竖拼,段间插入
+    ``_CROSS_PAGE_SEPARATOR_PX`` 高的白色分隔带。任一段裁剪为空(如题号在页尾、正文全在
+    下页)只送非空段;两段都为空返回空字节,由调用方降级整页送图。
+    """
+
+    pages = block.pages
+    if len(pages) < 2:
+        return b""
+
+    try:
+        import pymupdf
+    except ImportError as exc:  # pragma: no cover - 依赖已在 pyproject
+        raise RuntimeError("PyMuPDF is required for PDF question rendering") from exc
+
+    bounds_by_page = bounds_by_page or {}
+    segments: list[bytes] = []
+    with pymupdf.open(file_path) as document:
+        for page_number in pages:
+            page = document[page_number - 1]
+            clip = question_clip_rect(
+                page,
+                block,
+                pad=pad,
+                bounds=bounds_by_page.get(page_number),
+                box=page_bbox(block, page_number),
+            )
+            if clip.is_empty or clip.width < 1 or clip.height < 1:
+                continue
+            pixmap = page.get_pixmap(
+                clip=clip, matrix=pymupdf.Matrix(scale, scale), alpha=False
+            )
+            if pixmap.width < 1 or pixmap.height < 1:
+                continue
+            segments.append(pixmap.tobytes("png"))
+
+    if not segments:
+        logger.warning(
+            "PDF text layer: cross-page question has no renderable segment (pages %s)",
+            pages,
+        )
+        return b""
+    if len(segments) == 1:
+        logger.info(
+            "PDF text layer: cross-page question kept a single segment (pages %s)",
+            pages,
+        )
+        return segments[0]
+    logger.info(
+        "PDF text layer: cross-page question stitched %d segments (pages %s)",
+        len(segments),
+        pages,
+    )
+    return _stack_png_segments(segments, _CROSS_PAGE_SEPARATOR_PX)

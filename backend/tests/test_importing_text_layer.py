@@ -21,9 +21,13 @@ from app.services.importing.text_layer import (
     figure_regions_by_page,
     formula_density,
     formula_density_threshold,
+    page_bbox,
+    page_lines,
     page_text_from_raw,
     question_clip_rect,
     question_vertical_bounds,
+    question_vertical_bounds_by_page,
+    render_cross_page_image,
     render_local_question,
     render_question_image,
     split_questions,
@@ -620,6 +624,171 @@ def test_render_question_image_clamps_padding_to_neighbour_question(tmp_path):
 
     assert _crop_colors(clamped) == (False, True)  # 只有本题底纹
     assert _crop_colors(loose) == (True, True)  # 不收紧留白则带出第 2 题底纹
+
+
+# --- 跨页题两段裁剪拼竖图(逐题精抽跨页修复) --------------------------------
+
+
+def _cross_pdf(path):
+    """两页,每页各有「本题段」底纹与紧邻的「下一题」底纹,验证跨页拼图的几何隔离。"""
+
+    import pymupdf
+
+    document = pymupdf.open()
+    first_page = document.new_page(width=400, height=200)
+    first_page.draw_rect(pymupdf.Rect(0, 19, 400, 32), fill=(0, 0, 1))  # 第 1 页本题段(蓝)
+    first_page.draw_rect(pymupdf.Rect(0, 33, 400, 47), fill=(1, 0, 0))  # 第 1 页下一题(红)
+    second_page = document.new_page(width=400, height=200)
+    second_page.draw_rect(pymupdf.Rect(0, 19, 400, 32), fill=(0, 0.6, 0))  # 第 2 页本题段(绿)
+    second_page.draw_rect(pymupdf.Rect(0, 33, 400, 47), fill=(1, 1, 0))  # 第 2 页下一题(黄)
+    document.save(path)
+    document.close()
+    return path
+
+
+def _cross_block(page1_top=19.0, page2_top=19.0):
+    """一道跨两页的题:第 1 页一段行 + 第 2 页一段行(各带独立页面坐标系)。"""
+
+    return QuestionBlock(
+        label="1.",
+        number=1,
+        lines=[
+            TextLine(
+                page=1,
+                bbox=(0.0, page1_top, 400.0, page1_top + 13.0),
+                spans=[_span("题干")],
+            ),
+            TextLine(
+                page=2,
+                bbox=(0.0, page2_top, 400.0, page2_top + 13.0),
+                spans=[_span("续行")],
+            ),
+        ],
+    )
+
+
+def _png_has_color(png, rgb, tol=60):
+    """裁剪图里是否出现指定颜色(0-1 浮点三通道,容差匹配)。"""
+
+    import pymupdf
+
+    target = tuple(round(channel * 255) for channel in rgb)
+    pixmap = pymupdf.Pixmap(png)
+    for offset in range(0, len(pixmap.samples), pixmap.n):
+        pixel = pixmap.samples[offset : offset + 3]
+        if all(abs(value - want) <= tol for value, want in zip(pixel, target)):
+            return True
+    return False
+
+
+def test_page_lines_and_page_bbox_group_by_page():
+    """跨页题的行/bbox 按页取,绝不落到跨页并集(review P2-4)。"""
+
+    block = _cross_block(page1_top=19.0, page2_top=59.0)
+
+    assert [line.page for line in page_lines(block, 1)] == [1]
+    assert [line.page for line in page_lines(block, 2)] == [2]
+    assert page_lines(block, 3) == []
+    assert page_bbox(block, 1) == (0.0, 19.0, 400.0, 32.0)
+    assert page_bbox(block, 2) == (0.0, 59.0, 400.0, 72.0)
+    assert page_bbox(block, 3) == (0.0, 0.0, 0.0, 0.0)
+    # 跨页并集 (0,19,400,72) 与逐页 bbox 不同:裁剪必须用逐页值。
+    assert block.bbox == (0.0, 19.0, 400.0, 72.0) != page_bbox(block, 1)
+
+
+def test_question_vertical_bounds_by_page_uses_only_that_page_neighbours():
+    """按页算上下硬边界:另一页的邻题行不参与,同页邻题只收紧本页。"""
+
+    block = _cross_block(page1_top=0.0, page2_top=40.0)
+    page1_neighbour = _stacked(1, 2, 20.0)  # 第 1 页正下方邻题
+    page2_neighbour = _stacked(2, 3, 60.0)  # 第 2 页正下方邻题
+    blocks = [block, page1_neighbour, page2_neighbour]
+
+    assert question_vertical_bounds_by_page(block, blocks, 1) == (0.0, 20.0)
+    assert question_vertical_bounds_by_page(block, blocks, 2) == (40.0, 60.0)
+
+
+def test_question_vertical_bounds_by_page_falls_back_to_page_bbox():
+    """该页无邻题 → 退回该页 bbox 上下沿,不借用另一页的题。"""
+
+    block = _cross_block(page1_top=5.0, page2_top=45.0)
+    other_page_neighbour = _stacked(1, 9, 200.0)
+
+    assert question_vertical_bounds_by_page(
+        block, [block, other_page_neighbour], 2
+    ) == (45.0, 58.0)
+
+
+def test_render_cross_page_image_stitches_two_segments_with_isolated_geometry(tmp_path):
+    """跨页题两段竖拼成一张图:段间 16px 分隔带,不越页也不含同页其它题底纹。"""
+
+    import pymupdf
+
+    pdf_path = _cross_pdf(tmp_path / "cross.pdf")
+    crop = render_cross_page_image(
+        pdf_path, _cross_block(), bounds_by_page={1: (19.0, 33.0), 2: (19.0, 33.0)}
+    )
+    pixmap = pymupdf.Pixmap(crop)
+
+    # 两段各 14pt 高 ×2 缩放 = 28px,中间 16px 白色分隔带。
+    assert pixmap.height == pytest.approx((14 + 14) * 2 + 16, abs=2)
+    assert pixmap.width == pytest.approx(400 * 2, abs=2)
+    # 只含两页「本题段」底纹(蓝/绿);不含任一同页邻题底纹(红/黄)。
+    assert _png_has_color(crop, (0, 0, 1))
+    assert _png_has_color(crop, (0, 0.6, 0))
+    assert not _png_has_color(crop, (1, 0, 0))
+    assert not _png_has_color(crop, (1, 1, 0))
+
+
+def test_render_cross_page_image_without_bounds_bleeds_into_same_page_neighbour(tmp_path):
+    """不传按页 bounds 时留白带出同页下一题底纹 —— 证明按页边界确实在收紧裁剪窗。"""
+
+    pdf_path = _cross_pdf(tmp_path / "cross.pdf")
+
+    loose = render_cross_page_image(pdf_path, _cross_block())
+
+    assert _png_has_color(loose, (1, 0, 0))
+    assert _png_has_color(loose, (1, 1, 0))
+
+
+def test_render_cross_page_image_sends_single_segment_when_other_page_empty(tmp_path):
+    """任一段裁剪为空(如正文全在下页)→ 只送非空段,不带分隔带。"""
+
+    import pymupdf
+
+    pdf_path = _cross_pdf(tmp_path / "cross.pdf")
+    block = _cross_block(page2_top=500.0)  # 第 2 页段落在页外 → 裁剪窗为空
+
+    crop = render_cross_page_image(pdf_path, block, bounds_by_page={1: (19.0, 33.0)})
+    pixmap = pymupdf.Pixmap(crop)
+
+    assert _png_has_color(crop, (0, 0, 1))  # 只有第 1 页一段
+    assert not _png_has_color(crop, (0, 0.6, 0))
+    assert pixmap.height == pytest.approx(14 * 2, abs=2)  # 无 16px 分隔带
+
+
+def test_render_cross_page_image_returns_empty_when_no_segment_renderable(tmp_path):
+    """两段都落在页外 → 空字节,由调用方降级整页送图。"""
+
+    pdf_path = _cross_pdf(tmp_path / "cross.pdf")
+    block = _cross_block(page1_top=500.0, page2_top=500.0)
+
+    assert render_cross_page_image(pdf_path, block) == b""
+
+
+def test_render_cross_page_image_returns_empty_for_single_page_block(tmp_path):
+    """非跨页题块不归拼图渲染器管(单页题仍走 render_question_image)。"""
+
+    pdf_path = _cross_pdf(tmp_path / "cross.pdf")
+    block = QuestionBlock(
+        label="1.",
+        number=1,
+        lines=[
+            TextLine(page=1, bbox=(0.0, 19.0, 400.0, 32.0), spans=[_span("题干")])
+        ],
+    )
+
+    assert render_cross_page_image(pdf_path, block) == b""
 
 
 # --- P1-1 页面噪声 / 页眉页脚 / 跨页续行 -------------------------------------
