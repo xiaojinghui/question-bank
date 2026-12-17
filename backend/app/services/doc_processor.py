@@ -107,8 +107,8 @@ class DocProcessor:
             "questions": extracted_questions,
         }
 
-    async def ingest_pdf(self, file_path: Path, *, task_id: str = None):
-        return await self._pdf_ingestor.ingest(file_path, task_id=task_id)
+    async def ingest_pdf(self, file_path: Path, *, task_id: str = None, db: AsyncSession = None):
+        return await self._pdf_ingestor.ingest(file_path, task_id=task_id, db=db)
 
     async def process_pdf(
         self,
@@ -129,7 +129,7 @@ class DocProcessor:
         image_urls: list[str] = []
         task_id = task_id or str(uuid.uuid4())
         if images is None:
-            doc = await self.ingest_pdf(file_path, task_id=task_id)
+            doc = await self.ingest_pdf(file_path, task_id=task_id, db=db)
             task_id = doc.task_id
             images = doc.images
             image_urls = doc.image_urls

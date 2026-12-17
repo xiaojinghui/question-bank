@@ -169,7 +169,7 @@ async def process_task(db: AsyncSession, task: ImportTask):
             import uuid
             proc_task_id = str(uuid.uuid4())
             pdf_doc = await doc_processor.ingest_pdf(
-                file_path, task_id=proc_task_id
+                file_path, task_id=proc_task_id, db=db
             )
             if not pdf_doc.images:
                 raise ValueError("PDF does not contain any pages")

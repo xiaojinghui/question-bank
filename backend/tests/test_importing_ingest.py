@@ -9,6 +9,7 @@ import pymupdf
 
 import app.services.importing.ingest as ingest_module
 from app.core.config import settings
+from app.services.importing.figure_vision import FigureBBox
 from app.services.importing.ingest import (
     DocxIngestor,
     ImageIngestor,
@@ -348,3 +349,101 @@ def test_locate_figure_regions_drops_vector_banner_but_keeps_vector_figure():
     region = regions[0]
     assert region.y0 == pytest.approx(332.0, abs=0.5)
     assert region.y1 == pytest.approx(468.0, abs=0.5)
+
+
+async def test_pdf_ingestor_uses_vision_when_heuristic_empty(monkeypatch, tmp_path):
+    """照片式「整页一张位图」:确定性判空 → 视觉定位命中 → 产出 figures/fig_urls。"""
+    pdf_path = tmp_path / "photo.pdf"
+    with pymupdf.open() as document:
+        page = document.new_page(width=400, height=300)
+        page.insert_image(page.rect, stream=_png_bytes())
+        document.save(pdf_path)
+
+    with pymupdf.open(pdf_path) as document:
+        assert locate_figure_regions(document[0]) == []  # 确定性定位确实判空
+
+    async def fake_detect(image_bytes, *, db=None, w, h, provider=None, config=None):
+        return [FigureBBox(x0=0.1, y0=0.1, x1=0.5, y1=0.5)]
+
+    monkeypatch.setattr(ingest_module.figure_vision, "detect_figures", fake_detect)
+
+    doc = await PdfIngestor().ingest(pdf_path, task_id="pdf-vision", db=object())
+
+    assert doc.fig_urls == ["/static/media/pdf-vision/fig-1-1.png"]
+    assert doc.fig_pages == [1]
+    assert (settings.MEDIA_DIR / "pdf-vision" / "fig-1-1.png").exists()
+
+
+async def test_pdf_ingestor_keeps_deterministic_for_native_pdf(monkeypatch, tmp_path):
+    """原生嵌入图:确定性定位命中 → 即便传了 db 也不触发视觉调用。"""
+    pdf_path = tmp_path / "native.pdf"
+    with pymupdf.open() as document:
+        page = document.new_page(width=400, height=400)
+        page.insert_image(pymupdf.Rect(100, 100, 220, 216), stream=_png_bytes())
+        document.save(pdf_path)
+
+    called = {"count": 0}
+
+    async def fake_detect(*args, **kwargs):
+        called["count"] += 1
+        raise AssertionError("native PDF must not trigger vision detection")
+
+    monkeypatch.setattr(ingest_module.figure_vision, "detect_figures", fake_detect)
+
+    doc = await PdfIngestor().ingest(pdf_path, task_id="pdf-native", db=object())
+
+    assert called["count"] == 0
+    assert doc.fig_urls == ["/static/media/pdf-native/fig-1-1.png"]
+
+
+async def test_pdf_ingestor_propagates_429_from_vision(monkeypatch, tmp_path):
+    """429 从视觉定位向上传播,不被页级/整份 PDF 的失败隔离吞掉。"""
+    pdf_path = tmp_path / "photo429.pdf"
+    with pymupdf.open() as document:
+        page = document.new_page(width=400, height=300)
+        page.insert_image(page.rect, stream=_png_bytes())
+        document.save(pdf_path)
+
+    async def fake_detect(image_bytes, *, db=None, w, h, provider=None, config=None):
+        raise ValueError("429 RESOURCE_EXHAUSTED")
+
+    monkeypatch.setattr(ingest_module.figure_vision, "detect_figures", fake_detect)
+
+    with pytest.raises(ValueError):
+        await PdfIngestor().ingest(pdf_path, task_id="pdf-429", db=object())
+
+
+async def test_pdf_ingestor_skips_vision_when_disabled(monkeypatch, tmp_path):
+    """VISION_FIGURE_DETECTION=0 时完全跳过视觉定位(= 现状行为)。"""
+    pdf_path = tmp_path / "photo-off.pdf"
+    with pymupdf.open() as document:
+        page = document.new_page(width=400, height=300)
+        page.insert_image(page.rect, stream=_png_bytes())
+        document.save(pdf_path)
+
+    monkeypatch.setenv("VISION_FIGURE_DETECTION", "0")
+
+    doc = await PdfIngestor().ingest(pdf_path, task_id="pdf-off", db=object())
+
+    assert doc.figures == []
+    assert doc.fig_urls == []
+
+
+async def test_pdf_ingestor_isolation_keeps_page_images_on_vision_failure(monkeypatch, tmp_path):
+    """非 429 的视觉定位失败只丢题图:整页 page-1.png 与页图字节照常产出。"""
+    pdf_path = tmp_path / "photo-fail.pdf"
+    with pymupdf.open() as document:
+        page = document.new_page(width=400, height=300)
+        page.insert_image(page.rect, stream=_png_bytes())
+        document.save(pdf_path)
+
+    async def fake_detect(image_bytes, *, db=None, w, h, provider=None, config=None):
+        raise RuntimeError("model timeout")
+
+    monkeypatch.setattr(ingest_module.figure_vision, "detect_figures", fake_detect)
+
+    doc = await PdfIngestor().ingest(pdf_path, task_id="pdf-fail-iso", db=object())
+
+    assert doc.figures == []
+    assert len(doc.images) == 1
+    assert (settings.MEDIA_DIR / "pdf-fail-iso" / "page-1.png").exists()

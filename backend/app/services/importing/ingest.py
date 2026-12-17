@@ -20,6 +20,7 @@ from urllib.parse import quote, unquote, urlsplit
 import pypandoc
 
 from app.core.config import settings
+from app.services.importing import figure_vision
 
 logger = logging.getLogger(__name__)
 
@@ -445,13 +446,37 @@ def _crop_figure(page, rect, *, scale: float = _FIGURE_SCALE) -> bytes:
 
 class PdfIngestor:
     async def ingest(
-        self, file_path: Path, *, task_id: Optional[str] = None
+        self,
+        file_path: Path,
+        *,
+        task_id: Optional[str] = None,
+        db=None,
     ) -> CanonicalDoc:
-        """Render PDF pages to PNG files for vision-model extraction."""
+        """Render PDF pages to PNG files for vision-model extraction.
+
+        ``db`` 仅在「确定性定位判空」的照片/扫描页上传给视觉定位调用(复用同一视觉模型);原生
+        PDF 命中确定性区域时不触发视觉调用,``db=None`` 时也完全跳过视觉定位(纯确定性摄取)。
+        """
         task_id = _ensure_task_id(task_id)
         media_dir = settings.MEDIA_DIR / task_id
-        images, image_urls, figures = await asyncio.to_thread(
+        images, image_urls, deterministic, page_dims = await asyncio.to_thread(
             self._render_pages, file_path, media_dir, task_id
+        )
+
+        # 视觉定位只补「确定性判空」的页:命中确定性区域的原生 PDF 页零成本、零回归。
+        regions_by_page: dict[int, list] = {}
+        for index, deterministic_regions in enumerate(deterministic):
+            if deterministic_regions:
+                regions_by_page[index] = deterministic_regions
+            elif db is not None:
+                pt_regions = await self._vision_regions(
+                    images[index], page_dims[index], index + 1, db=db
+                )
+                if pt_regions:
+                    regions_by_page[index] = pt_regions
+
+        figures = await asyncio.to_thread(
+            self._crop_and_store_figures, file_path, regions_by_page, media_dir, task_id
         )
         return CanonicalDoc(
             task_id=task_id,
@@ -463,8 +488,11 @@ class PdfIngestor:
 
     def _render_pages(
         self, file_path: Path, media_dir: Path, task_id: str
-    ) -> tuple[list[bytes], list[str], list[FigureImage]]:
-        """整页渲染 + 题图区域裁剪落库,返回 (页图字节, 页图 URL, 题图列表)。"""
+    ) -> tuple[list[bytes], list[str], list[list[tuple]], list[tuple]]:
+        """整页渲染 + 确定性题图定位,返回 (页图字节, 页图 URL, 每页确定性区域(pt 元组), 页尺寸(pt))。
+
+        区域用纯 pt 元组承载,跨到视觉定位/裁切阶段时不再持有 PyMuPDF Page(避免跨线程引用)。
+        """
         try:
             import pymupdf
         except ImportError as exc:
@@ -473,34 +501,89 @@ class PdfIngestor:
         media_dir.mkdir(parents=True, exist_ok=True)
         images: list[bytes] = []
         image_urls: list[str] = []
-        figures: list[FigureImage] = []
+        deterministic: list[list[tuple]] = []
+        page_dims: list[tuple] = []
         with pymupdf.open(file_path) as document:
             for page_number, page in enumerate(document, start=1):
-                matrix = pymupdf.Matrix(2, 2)
-                pixmap = page.get_pixmap(matrix=matrix, alpha=False)
+                pixmap = page.get_pixmap(matrix=pymupdf.Matrix(2, 2), alpha=False)
                 image_data = pixmap.tobytes("png")
                 image_path = media_dir / f"page-{page_number}.png"
                 image_path.write_bytes(image_data)
                 images.append(image_data)
                 image_urls.append(f"/static/media/{task_id}/page-{page_number}.png")
 
-                try:
-                    regions = locate_figure_regions(page)
-                except Exception as exc:  # 单页定位失败不应让整份 PDF 导入失败
-                    logger.warning(
-                        "PDF page %d figure detection failed: %s", page_number, exc
-                    )
-                    regions = []
+                regions = self._deterministic_regions(page, page_number)
+                deterministic.append(
+                    [(rect.x0, rect.y0, rect.x1, rect.y1) for rect in regions]
+                )
+                page_dims.append((page.rect.width, page.rect.height))
+        return images, image_urls, deterministic, page_dims
 
-                for figure_index, rect in enumerate(regions, start=1):
-                    # 逐张隔离:单张裁剪/写盘失败只跳过该张,不影响整份 PDF 导入。
+    def _deterministic_regions(self, page, page_number: int) -> list:
+        """确定性定位:单页失败记 warning 并返回空(不拖垮整份 PDF 导入)。"""
+        try:
+            return locate_figure_regions(page)
+        except Exception as exc:
+            logger.warning("PDF page %d figure detection failed: %s", page_number, exc)
+            return []
+
+    async def _vision_regions(
+        self, image_data: bytes, page_dims: tuple, page_number: int, *, db
+    ) -> list[tuple]:
+        """照片/扫描页(确定性判空)才走的视觉定位;429 向上抛,其余失败该页置空。"""
+        if db is None:
+            return []
+        page_w, page_h = page_dims
+        try:
+            boxes = await figure_vision.detect_figures(
+                image_data, db=db, w=page_w, h=page_h
+            )
+        except Exception as exc:
+            if "429" in str(exc) or "RESOURCE_EXHAUSTED" in str(exc):
+                raise
+            logger.warning(
+                "PDF page %d vision figure detection failed: %s", page_number, exc
+            )
+            return []
+        if not boxes:
+            return []
+        try:
+            rects = [
+                figure_vision.rel_bbox_to_pt_rect(box, page_w=page_w, page_h=page_h)
+                for box in boxes
+            ]
+        except Exception as exc:
+            logger.warning(
+                "PDF page %d vision bbox conversion failed: %s", page_number, exc
+            )
+            return []
+        return [(rect.x0, rect.y0, rect.x1, rect.y1) for rect in rects]
+
+    def _crop_and_store_figures(
+        self,
+        file_path: Path,
+        regions_by_page: dict[int, list],
+        media_dir: Path,
+        task_id: str,
+    ) -> list[FigureImage]:
+        """按页定位结果逐张高分辨率裁剪并落盘;逐张隔离,单张失败只跳过该张。"""
+        import pymupdf
+
+        figures: list[FigureImage] = []
+        with pymupdf.open(file_path) as document:
+            for offset, page in enumerate(document):
+                page_number = offset + 1
+                for figure_index, region in enumerate(
+                    regions_by_page.get(offset, []), start=1
+                ):
+                    rect = pymupdf.Rect(region)
                     try:
                         figure_data = _crop_figure(page, rect)
                     except Exception as exc:
                         logger.warning(
                             "PDF page %d figure crop failed at %s: %s",
                             page_number,
-                            tuple(round(value, 1) for value in rect),
+                            tuple(round(value, 1) for value in region),
                             exc,
                         )
                         continue
@@ -508,7 +591,7 @@ class PdfIngestor:
                         logger.warning(
                             "PDF page %d figure crop produced no data at %s; skipped",
                             page_number,
-                            tuple(round(value, 1) for value in rect),
+                            tuple(round(value, 1) for value in region),
                         )
                         continue
 
@@ -530,4 +613,4 @@ class PdfIngestor:
                             url=f"/static/media/{task_id}/{figure_name}",
                         )
                     )
-        return images, image_urls, figures
+        return figures
