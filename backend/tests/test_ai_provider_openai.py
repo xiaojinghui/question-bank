@@ -131,3 +131,40 @@ async def test_openai_extract_appends_figure_images_after_pages_with_legend(monk
     # 编号带页码便于跨页对齐,页码只出现在说明文字里。
     assert "@@FIG1@@（第2页）" in text
     assert "@@FIG2@@（第5页）" in text
+
+
+async def test_openai_detect_figures_parses_normalized_bboxes(monkeypatch):
+    """detect_figures 解析模型返回的归一化 bbox JSON。"""
+    _install_fake_openai(
+        monkeypatch,
+        '{"figures": [{"bbox": [0.1, 0.2, 0.4, 0.5], "confidence": 0.9}]}',
+    )
+
+    provider = OpenAIProvider()
+    boxes = await provider.detect_figures(b"\x89PNG-page", {"API_KEY": "k"})
+
+    assert [box.as_tuple() for box in boxes] == [(0.1, 0.2, 0.4, 0.5)]
+    assert boxes[0].confidence == 0.9
+
+
+async def test_openai_detect_figures_reraises_429(monkeypatch):
+    """429 / RESOURCE_EXHAUSTED 必须向上抛,不可吞。"""
+    module = types.ModuleType("openai")
+
+    class _Completions:
+        async def create(self, **kwargs):
+            raise ValueError("429 rate limit exceeded")
+
+    class _Chat:
+        completions = _Completions()
+
+    class _Client:
+        def __init__(self, *args, **kwargs):
+            self.chat = _Chat()
+
+    module.AsyncOpenAI = _Client
+    monkeypatch.setitem(sys.modules, "openai", module)
+
+    provider = OpenAIProvider()
+    with pytest.raises(ValueError):
+        await provider.detect_figures(b"\x89PNG-page", {"API_KEY": "k"})
