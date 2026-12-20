@@ -317,7 +317,17 @@ class ImageIngestor:
         """单图视觉题图定位:开关关闭/无 db/定位失败→空;429 向上抛;逐张裁切隔离。"""
         if db is None:
             return []
-        boxes = await figure_vision.detect_figures(image_data, db=db, w=width, h=height)
+        # 与 PdfIngestor._vision_regions 对齐:整体兜底,定位前置错误
+        # (provider 配置解析/DB 异常等)不拖垮单图上传;429 仍向上抛。
+        try:
+            boxes = await figure_vision.detect_figures(
+                image_data, db=db, w=width, h=height
+            )
+        except Exception as exc:
+            if "429" in str(exc) or "RESOURCE_EXHAUSTED" in str(exc):
+                raise
+            logger.warning("Image vision figure detection failed: %s", exc)
+            return []
         if not boxes:
             return []
 

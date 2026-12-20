@@ -131,6 +131,27 @@ async def test_image_ingestor_skips_vision_when_disabled(monkeypatch):
     assert doc.fig_urls == []
 
 
+async def test_image_ingestor_isolates_vision_config_failure(monkeypatch):
+    """定位前置错误(provider 配置解析/DB 异常)只丢题图,不拖垮单图上传(review F1)。"""
+
+    async def boom(db, *, is_vision):
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(
+        "app.services.importing.provider_config.resolve_active_provider", boom
+    )
+
+    doc = await ImageIngestor().ingest(
+        io.BytesIO(_png_bytes()), task_id="img-config-fail", db=object()
+    )
+
+    assert doc.figures == []
+    assert doc.fig_urls == []
+    # 整图 image_data 照常产出并落盘,文本抽取链路不受影响。
+    assert doc.image_data.startswith(b"\x89PNG")
+    assert (settings.MEDIA_DIR / "img-config-fail" / "uploaded_image.png").exists()
+
+
 async def test_image_ingestor_isolates_figure_crop_failure(monkeypatch):
     """单张题图裁切/写盘失败只跳过该张,不影响整图摄取。"""
 
