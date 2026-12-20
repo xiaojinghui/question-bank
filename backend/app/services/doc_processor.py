@@ -83,9 +83,14 @@ class DocProcessor:
         Returns:
             Dict with task_id, image_url, and extracted questions
         """
-        doc = await self._image_ingestor.ingest(image_file, task_id=task_id)
+        doc = await self._image_ingestor.ingest(image_file, task_id=task_id, db=db)
         extracted_questions = await self._ai_extractor.extract(
-            "", db, image_data=doc.image_data, mode=mode, subject_id=subject_id
+            "",
+            db,
+            image_data=doc.image_data,
+            figures=doc.figures,
+            mode=mode,
+            subject_id=subject_id,
         )
         return {
             "task_id": doc.task_id,

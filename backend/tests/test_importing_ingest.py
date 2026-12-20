@@ -31,12 +31,124 @@ async def test_markdown_ingestor_saves_and_returns_doc():
     assert saved.read_text(encoding="utf-8") == "# hello"
 
 
-async def test_image_ingestor_returns_bytes_and_public_url():
-    doc = await ImageIngestor().ingest(io.BytesIO(b"\x89PNG-bytes"), task_id="img-unit")
+async def test_image_ingestor_returns_normalized_png_and_public_url():
+    doc = await ImageIngestor().ingest(io.BytesIO(_png_bytes()), task_id="img-unit")
 
-    assert doc.image_data == b"\x89PNG-bytes"
+    # 单图摄取统一归一化为 PNG(exif_transpose 后再重编码)。
+    assert doc.image_data.startswith(b"\x89PNG")
     assert doc.image_url == "/static/media/img-unit/uploaded_image.png"
-    assert (settings.MEDIA_DIR / "img-unit" / "uploaded_image.png").exists()
+    uploaded = settings.MEDIA_DIR / "img-unit" / "uploaded_image.png"
+    assert uploaded.exists()
+    assert uploaded.read_bytes() == doc.image_data
+
+
+def _jpeg_with_orientation(orientation: int) -> bytes:
+    """生成一张带 EXIF Orientation 的竖图(宽 4 高 8,上半红下半蓝)JPEG。"""
+    from PIL import Image
+
+    image = Image.new("RGB", (4, 8), (255, 0, 0))
+    for y in range(4, 8):
+        for x in range(4):
+            image.putpixel((x, y), (0, 0, 255))
+    exif = Image.Exif()
+    exif[0x0112] = orientation  # 0x0112 = Orientation
+    buffer = io.BytesIO()
+    image.save(buffer, format="JPEG", exif=exif)
+    return buffer.getvalue()
+
+
+async def test_image_ingestor_normalizes_exif_transpose():
+    """带 EXIF Orientation=6 的竖图经摄取后转正为横向 PNG(顺带修好竖图横显)。"""
+    raw = _jpeg_with_orientation(orientation=6)
+    doc = await ImageIngestor().ingest(io.BytesIO(raw), task_id="img-exif")
+
+    from PIL import Image
+
+    assert doc.image_data.startswith(b"\x89PNG")
+    with Image.open(io.BytesIO(doc.image_data)) as normalized:
+        # 4×8 竖图转正后为 8×4 横向。
+        assert normalized.size == (8, 4)
+
+
+async def test_image_ingestor_produces_figures_when_vision_hits(monkeypatch):
+    """视觉定位命中后裁出题图,page 恒为 1,落盘 fig-1-{n}.png。"""
+
+    async def fake_detect(image_bytes, *, db=None, w, h, provider=None, config=None):
+        assert image_bytes.startswith(b"\x89PNG")
+        return [FigureBBox(x0=0.0, y0=0.0, x1=0.5, y1=0.5)]
+
+    monkeypatch.setattr(ingest_module.figure_vision, "detect_figures", fake_detect)
+
+    doc = await ImageIngestor().ingest(
+        io.BytesIO(_png_bytes()), task_id="img-vision", db=object()
+    )
+
+    assert len(doc.figures) == 1
+    figure = doc.figures[0]
+    assert figure.page == 1
+    assert figure.url == "/static/media/img-vision/fig-1-1.png"
+    assert figure.data.startswith(b"\x89PNG")
+    assert (settings.MEDIA_DIR / "img-vision" / "fig-1-1.png").exists()
+
+
+async def test_image_ingestor_skips_vision_without_db(monkeypatch):
+    """无 db(纯摄取)时不做视觉定位,figures 恒为空。"""
+
+    def boom(*args, **kwargs):
+        raise AssertionError("vision must not run without db")
+
+    monkeypatch.setattr(ingest_module.figure_vision, "detect_figures", boom)
+
+    doc = await ImageIngestor().ingest(io.BytesIO(_png_bytes()), task_id="img-nodb")
+
+    assert doc.figures == []
+    assert doc.fig_urls == []
+
+
+async def test_image_ingestor_propagates_429_from_vision(monkeypatch):
+    """单图视觉定位 429 向上抛(同步路径最终表现为 500),不被吞。"""
+
+    async def fake_detect(image_bytes, *, db=None, w, h, provider=None, config=None):
+        raise ValueError("429 RESOURCE_EXHAUSTED")
+
+    monkeypatch.setattr(ingest_module.figure_vision, "detect_figures", fake_detect)
+
+    with pytest.raises(ValueError):
+        await ImageIngestor().ingest(
+            io.BytesIO(_png_bytes()), task_id="img-429", db=object()
+        )
+
+
+async def test_image_ingestor_skips_vision_when_disabled(monkeypatch):
+    """VISION_FIGURE_DETECTION=0 时跳过视觉定位(= 现状行为)。"""
+    monkeypatch.setenv("VISION_FIGURE_DETECTION", "0")
+
+    doc = await ImageIngestor().ingest(
+        io.BytesIO(_png_bytes()), task_id="img-off", db=object()
+    )
+
+    assert doc.figures == []
+    assert doc.fig_urls == []
+
+
+async def test_image_ingestor_isolates_figure_crop_failure(monkeypatch):
+    """单张题图裁切/写盘失败只跳过该张,不影响整图摄取。"""
+
+    async def fake_detect(image_bytes, *, db=None, w, h, provider=None, config=None):
+        return [FigureBBox(x0=0.0, y0=0.0, x1=0.25, y1=0.25)]
+
+    monkeypatch.setattr(ingest_module.figure_vision, "detect_figures", fake_detect)
+    monkeypatch.setattr(
+        ingest_module.figure_vision, "_crop_image_region", lambda image, rel_rect: (_ for _ in ()).throw(RuntimeError("boom"))
+    )
+
+    doc = await ImageIngestor().ingest(
+        io.BytesIO(_png_bytes()), task_id="img-crop-fail", db=object()
+    )
+
+    # 裁切失败只丢题图,整图 image_data 仍正常产出。
+    assert doc.figures == []
+    assert doc.image_data.startswith(b"\x89PNG")
 
 
 async def test_pdf_ingestor_renders_pages_and_returns_public_urls(tmp_path):

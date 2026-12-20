@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import glob
+import io
 import logging
 import re
 import shutil
@@ -253,7 +254,14 @@ class DocxIngestor:
 
 
 class ImageIngestor:
-    async def ingest(self, image_file: BinaryIO, *, task_id: Optional[str] = None) -> CanonicalDoc:
+    async def ingest(
+        self, image_file: BinaryIO, *, task_id: Optional[str] = None, db=None
+    ) -> CanonicalDoc:
+        """单图摄取:EXIF 转正 + 归一化为 PNG 后作为唯一 ``image_data`` 落盘。
+
+        ``db`` 供视觉题图定位(与 PDF 路径同一视觉模型);``db=None`` 时完全跳过定位,
+        仅做「EXIF 转正 + PNG 归一化 + 落盘」(纯摄取语义不变)。429 从定位向上抛。
+        """
         task_id = _ensure_task_id(task_id)
 
         media_dir = settings.MEDIA_DIR / task_id
@@ -262,19 +270,99 @@ class ImageIngestor:
         image_filename = "uploaded_image.png"
         image_path = media_dir / image_filename
 
-        image_data = await asyncio.to_thread(image_file.read)
+        raw_data = await asyncio.to_thread(image_file.read)
+        image_data, width, height = await asyncio.to_thread(
+            self._normalize_image, raw_data
+        )
+        await asyncio.to_thread(image_path.write_bytes, image_data)
 
-        def save_image():
-            with open(image_path, "wb") as f:
-                f.write(image_data)
-
-        await asyncio.to_thread(save_image)
+        figures = await self._vision_figures(
+            image_data, width=width, height=height, media_dir=media_dir, task_id=task_id, db=db
+        )
 
         return CanonicalDoc(
             task_id=task_id,
             image_data=image_data,
             image_url=f"/static/media/{task_id}/{image_filename}",
+            figures=figures,
         )
+
+    @staticmethod
+    def _normalize_image(raw: bytes) -> tuple[bytes, int, int]:
+        """Pillow 打开 → ``exif_transpose`` 转正 → 重编码 PNG,返回 (PNG 字节, 宽, 高)。
+
+        转正后归一化为 PNG 可移除 EXIF Orientation(顺带修好竖图横显),并保证定位与抽取
+        用的是同一个像素矩阵。无法解析的原始字节在此抛异常(与现有单图导入失败语义一致)。
+        """
+        from PIL import Image, ImageOps
+
+        with Image.open(io.BytesIO(raw)) as image:
+            image = ImageOps.exif_transpose(image)
+            if image.mode not in ("RGB", "RGBA"):
+                image = image.convert("RGBA" if "A" in image.getbands() else "RGB")
+            buffer = io.BytesIO()
+            image.save(buffer, format="PNG")
+            return buffer.getvalue(), image.width, image.height
+
+    async def _vision_figures(
+        self,
+        image_data: bytes,
+        *,
+        width: int,
+        height: int,
+        media_dir: Path,
+        task_id: str,
+        db,
+    ) -> List[FigureImage]:
+        """单图视觉题图定位:开关关闭/无 db/定位失败→空;429 向上抛;逐张裁切隔离。"""
+        if db is None:
+            return []
+        boxes = await figure_vision.detect_figures(image_data, db=db, w=width, h=height)
+        if not boxes:
+            return []
+
+        def crop_and_store() -> List[FigureImage]:
+            from PIL import Image
+
+            figures: List[FigureImage] = []
+            with Image.open(io.BytesIO(image_data)) as image:
+                for index, box in enumerate(boxes, start=1):
+                    try:
+                        figure_data = figure_vision._crop_image_region(
+                            image, box.as_tuple()
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            "Image figure %d crop failed: %s", index, exc
+                        )
+                        continue
+                    if not figure_data:
+                        logger.warning(
+                            "Image figure %d crop produced no data; skipped", index
+                        )
+                        continue
+
+                    figure_name = f"fig-1-{index}.png"
+                    try:
+                        (media_dir / figure_name).write_bytes(figure_data)
+                    except Exception as exc:
+                        logger.warning(
+                            "Image figure %d write failed (%s): %s",
+                            index,
+                            figure_name,
+                            exc,
+                        )
+                        continue
+                    figures.append(
+                        FigureImage(
+                            page=1,
+                            data=figure_data,
+                            url=f"/static/media/{task_id}/{figure_name}",
+                        )
+                    )
+            return figures
+
+        return await asyncio.to_thread(crop_and_store)
 
 
 # --- PDF 题图区域定位与裁剪 ----------------------------------------------------
