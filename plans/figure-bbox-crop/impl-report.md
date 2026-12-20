@@ -102,3 +102,37 @@
 - 关注点 1：`_normalize_image` 的 mode 分支——CMYK/LA 等罕见模式是否安全（已统一转 RGB/RGBA，`P` 转 RGB 防调色板）。
 - 关注点 2：`_vision_figures` 中 `boxes` 来自 `figure_vision.detect_figures`（已清洗并排序），裁切用 `box.as_tuple()` 直接传 `_crop_image_region`（归一化语义），请确认未误用 `rel_bbox_to_pixel_box` 的像素框再二次乘 width。
 - 关注点 3：`db=None` 分支的“纯摄取”是否仍满足非视觉流程（如未来可能的直接调用方）。
+
+---
+
+## 7. integration-test 验收报告（`2026-12-20`，integration-test 岗）
+
+### 7.1 测试复核结果
+
+| 项目 | 结果 | 输出 |
+|---|---|---|
+| 指定文件：`test_importing_ingest.py` + `test_importing_extract.py` + `test_importing_figure_vision.py` | ✅ | 修复前 `61 passed in 2.23s`；F1 修复后 `62 passed in 2.31s`（+1 为 F1 补充用例） |
+| 全量回归 `uv run pytest`（backend/） | ✅ | 修复前 **`423 passed, 1 skipped, 2 warnings in 23.95s`**——核实 §3.1 声明属实；修复后 **`424 passed, 1 skipped`** |
+| 1 skipped 归属 | ✅ | `tests/test_migrations.py:60`：`MYSQL_TEST_URL not set (needs a real MySQL)`，与本改动无关，基线即 skip |
+| `pnpm build`（frontend/） | ✅ | 先 `pnpm install`（worktree 缺 node_modules），`nuxt build` 完成：`Σ Total size: 2.21 MB`，`✨ Build complete!`；构建后工作区无脏文件 |
+
+### 7.2 F1 瑕疵核对与补充修复
+
+**核对结论：F1 属实。** `ImageIngestor._vision_figures`（`ingest.py:320`）对 `figure_vision.detect_figures` 的调用无整体兜底，而 `detect_figures` 内部 try 仅包住 `provider.detect_figures`；`resolve_active_provider`（DB 查询）、`get_ai_provider`、`sanitize_figure_bboxes` 任一抛非 429 异常都会使 `/upload/image-recognition` 整体 500，违反 design §7「档 2 失败 → `figures=[]`，文本抽取照常」，且与 PDF 路径（`_vision_regions` 已整体兜底）行为不一致。
+
+**修复（review 建议方案 1，提交 `945c7f3`）**：`_vision_figures` 对 `detect_figures` 整体 try/except——非 429 异常 `logger.warning` 后返回 `[]`；`429`/`RESOURCE_EXHAUSTED` 重抛（既有 `test_image_ingestor_propagates_429_from_vision` 仍绿，熔断语义不变）。补充用例 `test_image_ingestor_isolates_vision_config_failure`：patch `resolve_active_provider` 抛 `RuntimeError("db down")`，断言 `ingest` 仍成功、`figures == []`、`uploaded_image.png` 正常落盘——覆盖 review 指出的解析前置路径。
+
+### 7.3 checklist 状态更新（S5）
+
+- [x] `uv run pytest`（backend/）全绿（修复后 424 passed / 1 skipped）。
+- [x] `pnpm build`（frontend/）通过。
+- [ ] 手动 QA 三类输入（照片转 PDF / 单张截图 / 原生 PDF 回归）：**仍待补**——本环境无有效视觉模型 key 与额度，无法发起真实调用；逻辑层各分支（命中/无 db/429/开关关闭/裁切失败/前置配置失败）已由 monkeypatch 单测覆盖。
+- [ ] 复核页/题库编辑器题图可见可删、无裸 `@@FIGn@@`：依赖上述手动 QA，**待补**。
+
+### 7.4 最终验收结论
+
+**代码侧验收通过（S1–S4 + S5 自动化项），F1 已修复；S5 手动 QA 待有 key 环境补跑后整项闭环。**
+
+- 全量回归复核通过（423 passed / 1 skipped 属实；含 F1 修复与补充用例后为 424 passed / 1 skipped）；`pnpm build` 通过；通用红线逐项复核未破（`git diff cce143e..HEAD --name-status` 仅后端 4 文件 + 报告，无迁移、无契约改动）。
+- F1 由 integration-test 核实为真实缺陷并已按 review 建议修复（`945c7f3`），两条路径（PDF/单图）失败隔离语义现已一致。
+- 剩余两项（三类手动 QA、前端题图展示验证）不阻塞代码合并，建议在具备视觉模型 key 的环境按 review §3 的 4 步清单补跑后，在 approval-log 追加最终闭环记录。
