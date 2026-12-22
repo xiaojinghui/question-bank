@@ -5,6 +5,12 @@ import logging
 import asyncio
 from pydantic import BaseModel
 from app.schemas.ai import AIQuestion, QuestionList
+from app.services.importing.figure_vision import (
+    FIGURE_DETECT_PROMPT,
+    FigureBBox,
+    FigureDetectResult,
+    parse_detect_result,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -106,6 +112,25 @@ class AIProvider(ABC):
             
         Returns:
             List of AIQuestion objects
+        """
+        pass
+
+    @abstractmethod
+    async def detect_figures(
+        self,
+        image_data: bytes,
+        config: Dict[str, str] = None,
+    ) -> List[FigureBBox]:
+        """
+        Locate figure regions on a single page/image and return normalized bboxes.
+
+        Args:
+            image_data: Bytes of the full page/image to analyze
+            config: Provider configuration
+
+        Returns:
+            List of FigureBBox with normalized (0..1) bbox coordinates; self-contained,
+            independent of the AIQuestion contract.
         """
         pass
 
@@ -449,6 +474,64 @@ class GeminiProvider(AIProvider):
             logger.error(f"Gemini API error: {e}")
             raise e
         return []
+
+    async def detect_figures(
+        self,
+        image_data: bytes,
+        config: Dict[str, str] = None,
+    ) -> List[FigureBBox]:
+        try:
+            from google import genai
+            from google.genai import types
+        except ImportError:
+            logger.error("google-genai package not installed")
+            return []
+
+        config = config or {}
+        api_key = config.get("API_KEY")
+        if not api_key:
+            logger.warning("API_KEY not configured for Gemini")
+            return []
+
+        client_kwargs = {"api_key": api_key}
+        base_url = config.get("BASE_URL")
+        if base_url:
+            client_kwargs["http_options"] = {"base_url": base_url}
+        client = genai.Client(**client_kwargs)
+
+        model_name = config.get("MODEL_NAME", "gemini-2.0-flash-exp")
+        contents = [
+            FIGURE_DETECT_PROMPT,
+            types.Part.from_bytes(
+                data=image_data, mime_type=_image_mime_type(image_data)
+            ),
+        ]
+
+        try:
+            def generate_content():
+                return client.models.generate_content(
+                    model=model_name,
+                    contents=contents,
+                    config=types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        response_schema=FigureDetectResult,
+                    ),
+                )
+
+            response = await asyncio.to_thread(generate_content)
+        except Exception as e:
+            # 绝不吞:429 / RESOURCE_EXHAUSTED 必须向上抛,交给上层熔断。
+            logger.error(f"Gemini figure detection error: {e}")
+            raise
+
+        if not response.text:
+            return []
+        try:
+            data = json.loads(_clean_json_response(response.text))
+        except json.JSONDecodeError as e:
+            logger.error(f"Figure detection JSON decode error: {e}. Text: {response.text}")
+            raise
+        return parse_detect_result(data)
 
     async def rerank_knowledge_points(self, question_content: str, candidates: List[str], config: Dict[str, str] = None) -> List[str]:
         try:
@@ -847,6 +930,70 @@ class OpenAIProvider(AIProvider):
             # Propagate: swallowing here used to make extraction failures look like "0 questions
             # found" to callers, returning a silent 200 instead of a visible error.
             logger.exception(f"OpenAI API error: {e}")
+            raise
+
+    async def detect_figures(
+        self,
+        image_data: bytes,
+        config: Dict[str, str] = None,
+    ) -> List[FigureBBox]:
+        try:
+            from openai import AsyncOpenAI
+        except ImportError:
+            logger.error("openai package not installed")
+            return []
+
+        try:
+            config = config or {}
+            api_key = config.get("API_KEY")
+            base_url = config.get("BASE_URL")
+            if not api_key:
+                logger.warning("API_KEY not configured for OpenAI")
+                return []
+
+            client = AsyncOpenAI(api_key=api_key, base_url=base_url)
+            model_name = config.get("MODEL_NAME", "gpt-4o")
+
+            import base64
+            base64_image = base64.b64encode(image_data).decode("utf-8")
+            messages = [
+                {"role": "system", "content": FIGURE_DETECT_PROMPT},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": FIGURE_DETECT_PROMPT},
+                        {
+                            "type": "image_url",
+                            "image_url": {
+                                "url": f"data:{_image_mime_type(image_data)};base64,{base64_image}"
+                            },
+                        },
+                    ],
+                },
+            ]
+
+            response = await client.chat.completions.create(
+                model=model_name,
+                messages=messages,
+                response_format={"type": "json_object"},
+            )
+            content = response.choices[0].message.content
+            if not content or not content.strip():
+                logger.warning("OpenAI figure detection returned empty content")
+                return []
+
+            cleaned = _clean_json_response(content)
+            try:
+                data = json.loads(cleaned)
+            except json.JSONDecodeError as e:
+                raise ValueError(
+                    "AI figure detection返回的内容不是合法 JSON。"
+                    f"返回内容开头：{cleaned[:200]!r}"
+                ) from e
+            return parse_detect_result(data)
+        except Exception as e:
+            # 绝不吞:429 / RESOURCE_EXHAUSTED 必须向上抛,交给上层熔断。
+            logger.error(f"OpenAI figure detection error: {e}")
             raise
 
     async def rerank_knowledge_points(self, question_content: str, candidates: List[str], config: Dict[str, str] = None) -> List[str]:

@@ -3,10 +3,13 @@
 import sys
 import types
 
+import pytest
+
 from app.services.ai_provider import GeminiProvider
+from app.services.importing.figure_vision import FIGURE_DETECT_PROMPT
 
 
-def _install_fake_genai(monkeypatch):
+def _install_fake_genai(monkeypatch, text="[]", exc=None):
     """用 sys.modules 假 google.genai 捕获 contents/config,避免真实网络调用。"""
     captured = {}
 
@@ -21,9 +24,13 @@ def _install_fake_genai(monkeypatch):
             captured["contents"] = contents
             captured["config"] = config
 
-            class _Response:
-                text = "[]"
+            if exc is not None:
+                raise exc
 
+            class _Response:
+                pass
+
+            _Response.text = text
             return _Response()
 
     class _Client:
@@ -95,3 +102,31 @@ async def test_gemini_extract_without_figures_has_no_legend(monkeypatch):
     assert contents[0] == "PROMPT"
     assert "题图小图" not in contents[0]
     assert [part["data"] for part in contents[1:]] == [b"\x89PNG-single"]
+
+
+async def test_gemini_detect_figures_parses_normalized_bboxes(monkeypatch):
+    """detect_figures 走独立定位 prompt,返回归一化 bbox(自包含,非 AIQuestion)。"""
+    captured = _install_fake_genai(
+        monkeypatch,
+        text='```json\n{"figures": [{"bbox": [0.1, 0.2, 0.4, 0.5], "confidence": 0.9}]}\n```',
+    )
+
+    provider = GeminiProvider()
+    boxes = await provider.detect_figures(
+        b"\x89PNG-page", {"API_KEY": "k", "MODEL_NAME": "gemini-x"}
+    )
+
+    assert [box.as_tuple() for box in boxes] == [(0.1, 0.2, 0.4, 0.5)]
+    assert boxes[0].confidence == 0.9
+    # 请求:定位 prompt 在前,整页图在后。
+    assert captured["contents"][0] == FIGURE_DETECT_PROMPT
+    assert captured["contents"][1]["data"] == b"\x89PNG-page"
+
+
+async def test_gemini_detect_figures_reraises_429(monkeypatch):
+    """429 / RESOURCE_EXHAUSTED 必须向上抛,不可吞。"""
+    _install_fake_genai(monkeypatch, exc=ValueError("429 RESOURCE_EXHAUSTED"))
+
+    provider = GeminiProvider()
+    with pytest.raises(ValueError):
+        await provider.detect_figures(b"\x89PNG-page", {"API_KEY": "k"})

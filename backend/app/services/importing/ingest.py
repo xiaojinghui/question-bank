@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import glob
+import io
 import logging
 import re
 import shutil
@@ -20,6 +21,7 @@ from urllib.parse import quote, unquote, urlsplit
 import pypandoc
 
 from app.core.config import settings
+from app.services.importing import figure_vision
 
 logger = logging.getLogger(__name__)
 
@@ -252,7 +254,14 @@ class DocxIngestor:
 
 
 class ImageIngestor:
-    async def ingest(self, image_file: BinaryIO, *, task_id: Optional[str] = None) -> CanonicalDoc:
+    async def ingest(
+        self, image_file: BinaryIO, *, task_id: Optional[str] = None, db=None
+    ) -> CanonicalDoc:
+        """单图摄取:EXIF 转正 + 归一化为 PNG 后作为唯一 ``image_data`` 落盘。
+
+        ``db`` 供视觉题图定位(与 PDF 路径同一视觉模型);``db=None`` 时完全跳过定位,
+        仅做「EXIF 转正 + PNG 归一化 + 落盘」(纯摄取语义不变)。429 从定位向上抛。
+        """
         task_id = _ensure_task_id(task_id)
 
         media_dir = settings.MEDIA_DIR / task_id
@@ -261,19 +270,109 @@ class ImageIngestor:
         image_filename = "uploaded_image.png"
         image_path = media_dir / image_filename
 
-        image_data = await asyncio.to_thread(image_file.read)
+        raw_data = await asyncio.to_thread(image_file.read)
+        image_data, width, height = await asyncio.to_thread(
+            self._normalize_image, raw_data
+        )
+        await asyncio.to_thread(image_path.write_bytes, image_data)
 
-        def save_image():
-            with open(image_path, "wb") as f:
-                f.write(image_data)
-
-        await asyncio.to_thread(save_image)
+        figures = await self._vision_figures(
+            image_data, width=width, height=height, media_dir=media_dir, task_id=task_id, db=db
+        )
 
         return CanonicalDoc(
             task_id=task_id,
             image_data=image_data,
             image_url=f"/static/media/{task_id}/{image_filename}",
+            figures=figures,
         )
+
+    @staticmethod
+    def _normalize_image(raw: bytes) -> tuple[bytes, int, int]:
+        """Pillow 打开 → ``exif_transpose`` 转正 → 重编码 PNG,返回 (PNG 字节, 宽, 高)。
+
+        转正后归一化为 PNG 可移除 EXIF Orientation(顺带修好竖图横显),并保证定位与抽取
+        用的是同一个像素矩阵。无法解析的原始字节在此抛异常(与现有单图导入失败语义一致)。
+        """
+        from PIL import Image, ImageOps
+
+        with Image.open(io.BytesIO(raw)) as image:
+            image = ImageOps.exif_transpose(image)
+            if image.mode not in ("RGB", "RGBA"):
+                image = image.convert("RGBA" if "A" in image.getbands() else "RGB")
+            buffer = io.BytesIO()
+            image.save(buffer, format="PNG")
+            return buffer.getvalue(), image.width, image.height
+
+    async def _vision_figures(
+        self,
+        image_data: bytes,
+        *,
+        width: int,
+        height: int,
+        media_dir: Path,
+        task_id: str,
+        db,
+    ) -> List[FigureImage]:
+        """单图视觉题图定位:开关关闭/无 db/定位失败→空;429 向上抛;逐张裁切隔离。"""
+        if db is None:
+            return []
+        # 与 PdfIngestor._vision_regions 对齐:整体兜底,定位前置错误
+        # (provider 配置解析/DB 异常等)不拖垮单图上传;429 仍向上抛。
+        try:
+            boxes = await figure_vision.detect_figures(
+                image_data, db=db, w=width, h=height
+            )
+        except Exception as exc:
+            if "429" in str(exc) or "RESOURCE_EXHAUSTED" in str(exc):
+                raise
+            logger.warning("Image vision figure detection failed: %s", exc)
+            return []
+        if not boxes:
+            return []
+
+        def crop_and_store() -> List[FigureImage]:
+            from PIL import Image
+
+            figures: List[FigureImage] = []
+            with Image.open(io.BytesIO(image_data)) as image:
+                for index, box in enumerate(boxes, start=1):
+                    try:
+                        figure_data = figure_vision._crop_image_region(
+                            image, box.as_tuple()
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            "Image figure %d crop failed: %s", index, exc
+                        )
+                        continue
+                    if not figure_data:
+                        logger.warning(
+                            "Image figure %d crop produced no data; skipped", index
+                        )
+                        continue
+
+                    figure_name = f"fig-1-{index}.png"
+                    try:
+                        (media_dir / figure_name).write_bytes(figure_data)
+                    except Exception as exc:
+                        logger.warning(
+                            "Image figure %d write failed (%s): %s",
+                            index,
+                            figure_name,
+                            exc,
+                        )
+                        continue
+                    figures.append(
+                        FigureImage(
+                            page=1,
+                            data=figure_data,
+                            url=f"/static/media/{task_id}/{figure_name}",
+                        )
+                    )
+            return figures
+
+        return await asyncio.to_thread(crop_and_store)
 
 
 # --- PDF 题图区域定位与裁剪 ----------------------------------------------------
@@ -445,13 +544,37 @@ def _crop_figure(page, rect, *, scale: float = _FIGURE_SCALE) -> bytes:
 
 class PdfIngestor:
     async def ingest(
-        self, file_path: Path, *, task_id: Optional[str] = None
+        self,
+        file_path: Path,
+        *,
+        task_id: Optional[str] = None,
+        db=None,
     ) -> CanonicalDoc:
-        """Render PDF pages to PNG files for vision-model extraction."""
+        """Render PDF pages to PNG files for vision-model extraction.
+
+        ``db`` 仅在「确定性定位判空」的照片/扫描页上传给视觉定位调用(复用同一视觉模型);原生
+        PDF 命中确定性区域时不触发视觉调用,``db=None`` 时也完全跳过视觉定位(纯确定性摄取)。
+        """
         task_id = _ensure_task_id(task_id)
         media_dir = settings.MEDIA_DIR / task_id
-        images, image_urls, figures = await asyncio.to_thread(
+        images, image_urls, deterministic, page_dims = await asyncio.to_thread(
             self._render_pages, file_path, media_dir, task_id
+        )
+
+        # 视觉定位只补「确定性判空」的页:命中确定性区域的原生 PDF 页零成本、零回归。
+        regions_by_page: dict[int, list] = {}
+        for index, deterministic_regions in enumerate(deterministic):
+            if deterministic_regions:
+                regions_by_page[index] = deterministic_regions
+            elif db is not None:
+                pt_regions = await self._vision_regions(
+                    images[index], page_dims[index], index + 1, db=db
+                )
+                if pt_regions:
+                    regions_by_page[index] = pt_regions
+
+        figures = await asyncio.to_thread(
+            self._crop_and_store_figures, file_path, regions_by_page, media_dir, task_id
         )
         return CanonicalDoc(
             task_id=task_id,
@@ -463,8 +586,11 @@ class PdfIngestor:
 
     def _render_pages(
         self, file_path: Path, media_dir: Path, task_id: str
-    ) -> tuple[list[bytes], list[str], list[FigureImage]]:
-        """整页渲染 + 题图区域裁剪落库,返回 (页图字节, 页图 URL, 题图列表)。"""
+    ) -> tuple[list[bytes], list[str], list[list[tuple]], list[tuple]]:
+        """整页渲染 + 确定性题图定位,返回 (页图字节, 页图 URL, 每页确定性区域(pt 元组), 页尺寸(pt))。
+
+        区域用纯 pt 元组承载,跨到视觉定位/裁切阶段时不再持有 PyMuPDF Page(避免跨线程引用)。
+        """
         try:
             import pymupdf
         except ImportError as exc:
@@ -473,34 +599,89 @@ class PdfIngestor:
         media_dir.mkdir(parents=True, exist_ok=True)
         images: list[bytes] = []
         image_urls: list[str] = []
-        figures: list[FigureImage] = []
+        deterministic: list[list[tuple]] = []
+        page_dims: list[tuple] = []
         with pymupdf.open(file_path) as document:
             for page_number, page in enumerate(document, start=1):
-                matrix = pymupdf.Matrix(2, 2)
-                pixmap = page.get_pixmap(matrix=matrix, alpha=False)
+                pixmap = page.get_pixmap(matrix=pymupdf.Matrix(2, 2), alpha=False)
                 image_data = pixmap.tobytes("png")
                 image_path = media_dir / f"page-{page_number}.png"
                 image_path.write_bytes(image_data)
                 images.append(image_data)
                 image_urls.append(f"/static/media/{task_id}/page-{page_number}.png")
 
-                try:
-                    regions = locate_figure_regions(page)
-                except Exception as exc:  # 单页定位失败不应让整份 PDF 导入失败
-                    logger.warning(
-                        "PDF page %d figure detection failed: %s", page_number, exc
-                    )
-                    regions = []
+                regions = self._deterministic_regions(page, page_number)
+                deterministic.append(
+                    [(rect.x0, rect.y0, rect.x1, rect.y1) for rect in regions]
+                )
+                page_dims.append((page.rect.width, page.rect.height))
+        return images, image_urls, deterministic, page_dims
 
-                for figure_index, rect in enumerate(regions, start=1):
-                    # 逐张隔离:单张裁剪/写盘失败只跳过该张,不影响整份 PDF 导入。
+    def _deterministic_regions(self, page, page_number: int) -> list:
+        """确定性定位:单页失败记 warning 并返回空(不拖垮整份 PDF 导入)。"""
+        try:
+            return locate_figure_regions(page)
+        except Exception as exc:
+            logger.warning("PDF page %d figure detection failed: %s", page_number, exc)
+            return []
+
+    async def _vision_regions(
+        self, image_data: bytes, page_dims: tuple, page_number: int, *, db
+    ) -> list[tuple]:
+        """照片/扫描页(确定性判空)才走的视觉定位;429 向上抛,其余失败该页置空。"""
+        if db is None:
+            return []
+        page_w, page_h = page_dims
+        try:
+            boxes = await figure_vision.detect_figures(
+                image_data, db=db, w=page_w, h=page_h
+            )
+        except Exception as exc:
+            if "429" in str(exc) or "RESOURCE_EXHAUSTED" in str(exc):
+                raise
+            logger.warning(
+                "PDF page %d vision figure detection failed: %s", page_number, exc
+            )
+            return []
+        if not boxes:
+            return []
+        try:
+            rects = [
+                figure_vision.rel_bbox_to_pt_rect(box, page_w=page_w, page_h=page_h)
+                for box in boxes
+            ]
+        except Exception as exc:
+            logger.warning(
+                "PDF page %d vision bbox conversion failed: %s", page_number, exc
+            )
+            return []
+        return [(rect.x0, rect.y0, rect.x1, rect.y1) for rect in rects]
+
+    def _crop_and_store_figures(
+        self,
+        file_path: Path,
+        regions_by_page: dict[int, list],
+        media_dir: Path,
+        task_id: str,
+    ) -> list[FigureImage]:
+        """按页定位结果逐张高分辨率裁剪并落盘;逐张隔离,单张失败只跳过该张。"""
+        import pymupdf
+
+        figures: list[FigureImage] = []
+        with pymupdf.open(file_path) as document:
+            for offset, page in enumerate(document):
+                page_number = offset + 1
+                for figure_index, region in enumerate(
+                    regions_by_page.get(offset, []), start=1
+                ):
+                    rect = pymupdf.Rect(region)
                     try:
                         figure_data = _crop_figure(page, rect)
                     except Exception as exc:
                         logger.warning(
                             "PDF page %d figure crop failed at %s: %s",
                             page_number,
-                            tuple(round(value, 1) for value in rect),
+                            tuple(round(value, 1) for value in region),
                             exc,
                         )
                         continue
@@ -508,7 +689,7 @@ class PdfIngestor:
                         logger.warning(
                             "PDF page %d figure crop produced no data at %s; skipped",
                             page_number,
-                            tuple(round(value, 1) for value in rect),
+                            tuple(round(value, 1) for value in region),
                         )
                         continue
 
@@ -530,4 +711,4 @@ class PdfIngestor:
                             url=f"/static/media/{task_id}/{figure_name}",
                         )
                     )
-        return images, image_urls, figures
+        return figures

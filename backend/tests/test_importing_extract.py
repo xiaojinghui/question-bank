@@ -1,12 +1,14 @@
 """Phase 2 单测:抽取阶段拆分件(temp_id 分配、PromptBuilder tag 注入、图片遮罩还原)。"""
 
+import io
+
 import app.services.importing.extract as extract_module
 from app.models.subject import Subject
 from app.models.tag import Tag
 from app.models.tag_category import TagCategory
 from app.schemas.ai import AIQuestion
 from app.services.importing.extract import AIExtractor, _assign_temp_ids
-from app.services.importing.ingest import FigureImage
+from app.services.importing.ingest import CanonicalDoc, FigureImage
 from app.services.importing.prompt import PromptBuilder
 
 
@@ -418,3 +420,53 @@ async def test_extract_strips_page_suffix_copied_from_figure_legend(monkeypatch,
     for item in result:
         assert "页" not in item["content"]
         assert "@@FIG" not in item["content"]
+
+
+async def test_process_image_passes_figures_to_extract(monkeypatch):
+    """S4:process_image 把 ingest 产出的 doc.figures 与整图 image_data 一起交给 extract。"""
+    from app.services.doc_processor import DocProcessor
+
+    doc = CanonicalDoc(
+        task_id="t-img",
+        image_data=b"\x89PNG-full-image",
+        image_url="/static/media/t-img/uploaded_image.png",
+        figures=[FigureImage(page=1, data=b"fig-1", url="/static/media/t-img/fig-1-1.png")],
+    )
+
+    class _StubImageIngestor:
+        async def ingest(self, image_file, *, task_id=None, db=None):
+            self.received_db = db
+            return doc
+
+    class _RecordingAIExtractor:
+        def __init__(self):
+            self.received_figures = None
+            self.received_image_data = None
+
+        async def extract(
+            self,
+            content,
+            db,
+            *,
+            image_data=None,
+            images=None,
+            figures=None,
+            filename=None,
+            mode="extract",
+            subject_id=None,
+        ):
+            self.received_image_data = image_data
+            self.received_figures = figures
+            return [{"id": "q1", "content": "题干"}]
+
+    processor = DocProcessor()
+    processor._image_ingestor = _StubImageIngestor()
+    recorder = _RecordingAIExtractor()
+    processor._ai_extractor = recorder
+
+    result = await processor.process_image(io.BytesIO(b"raw"), db=object())
+
+    assert recorder.received_image_data == b"\x89PNG-full-image"
+    assert recorder.received_figures == doc.figures
+    assert result["questions"] == [{"id": "q1", "content": "题干"}]
+    assert result["image_url"] == "/static/media/t-img/uploaded_image.png"

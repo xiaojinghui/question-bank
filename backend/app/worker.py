@@ -272,7 +272,7 @@ async def _extract_pdf_questions(
     整页批仅保留给降级路径:``PDF_PER_QUESTION_VISION=False``、无文本层(扫描件)或
     solve 模式,批大小与改造前一致。本地题与视觉题同构,统一走 ``normalize.py`` 单一漏斗。
     """
-    pdf_doc = await doc_processor.ingest_pdf(file_path, task_id=task_id)
+    pdf_doc = await doc_processor.ingest_pdf(file_path, task_id=task_id, db=db)
     if not pdf_doc.images:
         raise ValueError("PDF does not contain any pages")
 
@@ -557,7 +557,6 @@ async def process_task(db: AsyncSession, task: ImportTask):
         elif task.file_type == 'pdf':
             import uuid
             proc_task_id = str(uuid.uuid4())
-
             async def _progress(
                 batch: int,
                 total_batches: int,
