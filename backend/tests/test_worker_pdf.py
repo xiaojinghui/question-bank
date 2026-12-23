@@ -167,7 +167,7 @@ def _page_text(number, *texts, figures=()):
 
 
 def _stub_ingest(images, figures=()):
-    async def _ingest(file_path, *, task_id):
+    async def _ingest(file_path, *, task_id, db=None):
         return CanonicalDoc(
             task_id=task_id,
             filename=Path(file_path).name,
